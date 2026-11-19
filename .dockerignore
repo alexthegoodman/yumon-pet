@@ -30,3 +30,9 @@ training-cache/undocumented/*
 training-cache/rust_docs/*
 !training-cache/rust_docs/rust_docs.bin
 !training-cache/rust_docs/report.json
+# Decoder base pretraining cache (Pet text cache, yumon_bpe).
+!training-cache/massive-2/
+training-cache/massive-2/*
+!training-cache/massive-2/pretrain/
+training-cache/massive-2/pretrain/*
+!training-cache/massive-2/pretrain/samples.bin

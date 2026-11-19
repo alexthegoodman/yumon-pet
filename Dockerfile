@@ -87,29 +87,39 @@ ENV RUST_BACKTRACE=1
 
 WORKDIR /app
 
-# The default image trains Yumon Code from training-cache/{documented,undocumented}
-# and the tokenizer.json from train_bpe. No Pet binary or cache is included.
-# Config paths must match the destinations below (or point at mounted volume files).
+# The default image trains a decoder-only base model on a Pet text cache
+# (`cache_samples --dataset`), e.g. the massive-2 pretraining cache with the
+# yumon_bpe tokenizer. The config's `tokenizer` and `cache` must be the
+# destinations below, and its `out_dir` should be under /workspace (the RunPod
+# volume) so checkpoints survive the pod. No curriculum, so no --require-curriculum.
 COPY --from=builder /build/target/release/train_code ./train_code
-ARG CODE_TOKENIZER=yumon_code_bpe
-ARG CODE_DATA=training-cache
-ARG CODE_CONFIG=configs/yumon-code.json
-# Rust books pretraining stage (cache_samples --rust-docs), built with the same tokenizer.
-ARG CODE_DOCS=training-cache/rust_docs
-COPY ${CODE_TOKENIZER}/tokenizer.json ./yumon_code_bpe/tokenizer.json
-# Whitelist the three allowed tiers. High, excluded and unscored data and the
-# full code.bin are never copied into the training image.
-COPY ${CODE_DATA}/documented/tier_1_low.bin ./training-cache/documented/tier_1_low.bin
-COPY ${CODE_DATA}/documented/tier_2_mild.bin ./training-cache/documented/tier_2_mild.bin
-COPY ${CODE_DATA}/documented/tier_3_moderate.bin ./training-cache/documented/tier_3_moderate.bin
-COPY ${CODE_DATA}/undocumented/tier_1_low.bin ./training-cache/undocumented/tier_1_low.bin
-COPY ${CODE_DATA}/undocumented/tier_2_mild.bin ./training-cache/undocumented/tier_2_mild.bin
-COPY ${CODE_DATA}/undocumented/tier_3_moderate.bin ./training-cache/undocumented/tier_3_moderate.bin
-COPY ${CODE_DOCS}/rust_docs.bin ./training-cache/rust_docs/rust_docs.bin
-COPY ${CODE_DOCS}/report.json ./training-cache/rust_docs/report.json
-COPY ${CODE_CONFIG} ./configs/yumon-code.json
-RUN ./train_code --config configs/yumon-code.json --require-curriculum --check
-CMD ["./train_code", "--config", "configs/yumon-code.json", "--require-curriculum"]
+ARG TOKENIZER=yumon_bpe
+ARG CACHE=training-cache/massive-2/pretrain/samples.bin
+ARG CONFIG=configs/yumon-dec-base-pretrain-jl-ffn64-ngram-gated-runpod.json
+COPY ${TOKENIZER}/tokenizer.json ./yumon_bpe/tokenizer.json
+COPY ${CACHE} ./training-cache/massive-2/pretrain/samples.bin
+COPY ${CONFIG} ./configs/runpod.json
+RUN ./train_code --config configs/runpod.json --check
+CMD ["./train_code", "--config", "configs/runpod.json"]
+
+# Yumon Code curriculum training (disabled; configs/yumon-code.json no longer
+# exists, pass a code config as CODE_CONFIG when restoring):
+# ARG CODE_TOKENIZER=yumon_code_bpe
+# ARG CODE_DATA=training-cache
+# ARG CODE_CONFIG=configs/yumon-code.json
+# ARG CODE_DOCS=training-cache/rust_docs
+# COPY ${CODE_TOKENIZER}/tokenizer.json ./yumon_code_bpe/tokenizer.json
+# COPY ${CODE_DATA}/documented/tier_1_low.bin ./training-cache/documented/tier_1_low.bin
+# COPY ${CODE_DATA}/documented/tier_2_mild.bin ./training-cache/documented/tier_2_mild.bin
+# COPY ${CODE_DATA}/documented/tier_3_moderate.bin ./training-cache/documented/tier_3_moderate.bin
+# COPY ${CODE_DATA}/undocumented/tier_1_low.bin ./training-cache/undocumented/tier_1_low.bin
+# COPY ${CODE_DATA}/undocumented/tier_2_mild.bin ./training-cache/undocumented/tier_2_mild.bin
+# COPY ${CODE_DATA}/undocumented/tier_3_moderate.bin ./training-cache/undocumented/tier_3_moderate.bin
+# COPY ${CODE_DOCS}/rust_docs.bin ./training-cache/rust_docs/rust_docs.bin
+# COPY ${CODE_DOCS}/report.json ./training-cache/rust_docs/report.json
+# COPY ${CODE_CONFIG} ./configs/yumon-code.json
+# RUN ./train_code --config configs/yumon-code.json --require-curriculum --check
+# CMD ["./train_code", "--config", "configs/yumon-code.json", "--require-curriculum"]
 
 # Pet training (disabled; restore together with the Pet build and ENV above):
 # COPY --from=builder /build/target/release/yumon-pet ./yumon-pet

@@ -10,8 +10,10 @@ Yumon Code (2026-10-09): `code_corpus` prepares recursive Rust sources with a
 case-preserving tokenizer and shifted full-sequence targets. `cache_samples
 --code-config configs/yumon-code.json` writes one raw-code cache; `train_code`
 uses the same config locally on WGPU and on RunPod CUDA, both FP32. `--check` is
-CPU-only validation. See README for preparation and context changes. Docker
-builds and launches only Code by default; Pet instructions are commented out.
+CPU-only validation. See README for preparation and context changes. Docker (2026-11-19) builds and launches the decoder base run: yumon_bpe,
+`training-cache/massive-2/pretrain/samples.bin` and
+`configs/yumon-dec-base-pretrain-jl-ffn64-ngram-gated-runpod.json` (out_dir under
+/workspace), no curriculum; the Code curriculum and Pet lines are commented out.
 Cache preparation prints 50 chunks by default (`--preview-samples` controls it). The chunker now uses syn to select complete structs/functions, with full
 impl/trait wrappers for methods; oversized items are reported and skipped.
 Old token-window caches must be rebuilt with the existing tokenizer. Five
