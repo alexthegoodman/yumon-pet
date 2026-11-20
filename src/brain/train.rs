@@ -68,12 +68,14 @@ pub type TrainRuntime = CudaTrainRuntime;
 // Vulkan/GL adapter, unlike wgpu, which RunPod's driver stack doesn't expose.
 // FP32 training on CUDA matches local WGPU precision, including AdamW moments.
 // Keep the explicit BF16 alias for optional kernel regression tests.
+// Bools are u32 like local WGPU (u8 until 2026-11-19, when RunPod runs trained to an
+// impossible loss and incoherent output while the same config was fine locally).
 pub type CudaTrainBackend = burn::backend::Autodiff<
-    burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime, f32, i32, u8>,
+    burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime, f32, i32, u32>,
     burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing,
 >;
 pub type CudaBf16TrainBackend = burn::backend::Autodiff<
-    burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime, burn::tensor::bf16, i32, u8>,
+    burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime, burn::tensor::bf16, i32, u32>,
     burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing,
 >;
 pub type CudaTrainRuntime = cubecl::cuda::CudaRuntime;

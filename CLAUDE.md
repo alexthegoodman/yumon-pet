@@ -478,3 +478,9 @@ helicopter, jet and mecha variants. Each is compiled and checked against `DeepPr
 in-domain inputs (`--cases`); `--export` writes the weights JSON the game imports with
 `tools/ar_import_wir.mjs`. Argmax keys use `unit(n*score + tiebreak)`. `tests/armageddon.rs`: 2 tests.
 
+
+RunPod bool element (2026-11-19): `CudaTrainBackend` / `CudaBf16TrainBackend` used u8 bools
+(local WGPU: u32). A RunPod run of the medium-1 gated config reached val_loss 0.32 / top-3 97%
+by batch 1,500 with incoherent generations, while the same config was normal locally (6.0 at
+batch 1,500). Both CUDA aliases now use u32; unverified on RunPod until the next run. WGPU cannot
+compile u8 bools, so this was not reproducible locally.
