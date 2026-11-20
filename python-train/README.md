@@ -1,4 +1,43 @@
-# Yumon Pet - PyTorch Sparse MoE Training
+# Yumon Pet - PyTorch training
+
+## Decoder (train_dec.py)
+
+PyTorch port of the Rust decoder (`YumonDecBrain`) that reads the same JSON config,
+sample cache and tokenizer as `train_code`: tied/factorized embedding, frozen JL ffn
+map, N-Grammer, attention gates, SwiGLU, interleaved RoPE. Same batches
+(`build_moe_batch` + `trim_batch`), AdamW (wd 0.01, eps 1e-7, per-tensor clip 1.0),
+linear LR, embedding dropout 0.05. bf16 autocast on CUDA (`--precision fp32` to turn
+off). Not ported: residual/attention JL, relu2, adaptive loss/depth, custom
+optimizers, curricula.
+
+```bash
+uv run python test_dec.py                                   # port tests (CPU)
+uv run python train_dec.py --config ../configs/<cfg>.json --root .. --limit-samples 2000 --max-steps 20 --out tmp-smoke
+uv run python generate_dec.py --checkpoint <out_dir>         # interactive; --prompt "..." -n 3
+docker build -f python-train/Dockerfile.dec -t <image> .     # from the yumon-pet root
+uv run python export_burn.py --checkpoint <out_dir> --out <burn_dir>
+cargo run --release --bin import_torch_dec -- <burn_dir>    # from yumon-pet/; then yumon_portal --checkpoint <burn_dir>
+```
+
+Output in the config's `out_dir` (or `--out`): `checkpoint.pt` (resumed automatically),
+`model.pt` + `config.json` + `tokenizer.json`, `train.csv`, `val.csv`,
+`inference_log.txt` (the 7 eval prompts as `Human: ...` every `--gen-every` steps).
+`val.csv` also scores the first 3 held-out rows one at a time and batched; they must
+match, which catches the row-mixing kernel bug that broke the CubeCL CUDA runs.
+The held-out split groups by prompt like Rust but draws with NumPy, so it is a
+different set of the same size.
+
+Burn export: `export_burn.py` renames the weights to `YumonDecBrain` paths
+(`torch_weights.pt`) and writes `metadata.json`, `tokenizer.json` and `parity.json`
+(fp32 CPU logits of 2 prompts). `import_torch_dec` loads them with burn-store (Linear
+weights transposed), fails on any missing or left-over tensor, writes `model.bin` and
+checks the logits on WGPU (fails at 1e-2; yumon-pytorch-cp1 gave 2.6e-5 with every argmax
+equal). JL maps and N-Grammer centroids come from the checkpoint, so Rust seeds don't matter.
+
+---
+
+## Sparse MoE (train.py)
+
 
 PyTorch / `uv` implementation of the **Yumon Pet** language brain. Switched from Burn to PyTorch for faster, more scalable training on modern NVIDIA GPUs (including RunPod deployment).
 
@@ -17,16 +56,16 @@ Features:
 
 ```
 yumon-pet/python-train/
-├── dataloader.py       # High-speed zstd binary loader for samples.bin & sequence batching
-├── model.py            # Sparse MoE transformer decoder with Flash Attention & RoPE
-├── train.py            # Complete training loop with AMP, aux loss, metrics & sample generation
-├── generate.py         # Interactive chat or single-prompt text generation
-├── test_model.py       # End-to-end component and dataset unit tests
-├── tokenizer.json      # 16k vocabulary BPE tokenizer
-├── pyproject.toml      # uv project definition
-├── requirements.txt    # Standard pip requirements
-├── Dockerfile          # RunPod CUDA 13 training image
-└── README.md
+â”œâ”€â”€ dataloader.py       # High-speed zstd binary loader for samples.bin & sequence batching
+â”œâ”€â”€ model.py            # Sparse MoE transformer decoder with Flash Attention & RoPE
+â”œâ”€â”€ train.py            # Complete training loop with AMP, aux loss, metrics & sample generation
+â”œâ”€â”€ generate.py         # Interactive chat or single-prompt text generation
+â”œâ”€â”€ test_model.py       # End-to-end component and dataset unit tests
+â”œâ”€â”€ tokenizer.json      # 16k vocabulary BPE tokenizer
+â”œâ”€â”€ pyproject.toml      # uv project definition
+â”œâ”€â”€ requirements.txt    # Standard pip requirements
+â”œâ”€â”€ Dockerfile          # RunPod CUDA 13 training image
+â””â”€â”€ README.md
 ```
 
 ---

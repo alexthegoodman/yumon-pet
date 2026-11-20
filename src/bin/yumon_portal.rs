@@ -424,6 +424,22 @@ mod desktop {
             let reply = responder("Hello", &[]).expect("inference with embedded model should succeed");
             assert!(!reply.trim().is_empty());
         }
+
+        /// YUMON_PORTAL_CHECKPOINT=<dir> cargo test --release --features desktop --bin
+        /// yumon_portal checkpoint_inference -- --nocapture (e.g. an import_torch_dec dir).
+        #[test]
+        fn checkpoint_inference_smoke() {
+            let Ok(dir) = std::env::var("YUMON_PORTAL_CHECKPOINT") else { return };
+            let responder = load_responder(&Args { checkpoint: Some(dir) }).expect("checkpoint should load");
+            let mut history = Vec::new();
+            for message in ["Hello Yumon", "How do plants grow?", "What is the universe?", "Tell me about friendship."] {
+                let reply = responder(message, &history).expect("inference should succeed");
+                println!("Human: {message}\nYumon: {reply}\n");
+                assert!(!reply.trim().is_empty());
+                history.push(ChatMessage { role: "user", text: message.into() });
+                history.push(ChatMessage { role: "yumon", text: reply });
+            }
+        }
     }
 
     pub fn run() -> Result<()> {

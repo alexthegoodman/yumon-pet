@@ -100,7 +100,10 @@ COPY ${TOKENIZER}/tokenizer.json ./yumon_bpe/tokenizer.json
 COPY ${CACHE} ./training-cache/massive-2/pretrain/samples.bin
 COPY ${CONFIG} ./configs/runpod.json
 RUN ./train_code --config configs/runpod.json --check
-CMD ["./train_code", "--config", "configs/runpod.json"]
+# Set the pod env var BATCH_PROBE=1 to run the batch-invariance/causality probe
+# (src/brain/batch_probe.rs) at seq 256 instead of training. Output goes to
+# the log and /workspace/batch_probe.txt; the pod then stays up so it can be read.
+CMD ["sh", "-c", "if [ -n \"$BATCH_PROBE\" ]; then for s in 256; do echo \"=== PROBE_SEQ=$s ===\"; PROBE_SEQ=$s ./train_code --batch-probe; done 2>&1 | tee /workspace/batch_probe.txt; sleep infinity; else exec ./train_code --config configs/runpod.json; fi"]
 
 # Yumon Code curriculum training (disabled; configs/yumon-code.json no longer
 # exists, pass a code config as CODE_CONFIG when restoring):

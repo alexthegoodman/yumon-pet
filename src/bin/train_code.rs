@@ -16,6 +16,11 @@ fn main() -> anyhow::Result<()> {
         /// Run tiny CUDA/FP32 MoE training and checkpoint checks; no corpus/config required.
         #[arg(long, conflicts_with = "check")]
         smoke_test: bool,
+        /// Check flash attention, the N-Grammer and a small decoder for batch invariance and
+        /// causality at batch sizes 1..128 on the training backend (src/brain/batch_probe.rs);
+        /// PROBE_BATCHES / PROBE_SEQ / PROBE_VOCAB override. No config needed.
+        #[arg(long, conflicts_with_all = ["check", "smoke_test"])]
+        batch_probe: bool,
         /// Override `adaptive_loss.mode` (disabled, difficulty, difficulty_progress,
         /// frequency) so experiment arms share one config file.
         #[arg(long)]
@@ -51,6 +56,11 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.smoke_test {
         return yumon_pet::brain::train::cuda_moe_smoke_test();
+    }
+    if args.batch_probe {
+        use yumon_pet::brain::{batch_probe, train::TrainBackend};
+        type Inner = <TrainBackend as burn::tensor::backend::AutodiffBackend>::InnerBackend;
+        return batch_probe::run_and_report::<Inner>(&Default::default(), &batch_probe::ProbeOptions::from_env()?);
     }
     let mut config = CodeConfig::load(&args.config)?;
     if let Some(init) = args.init_checkpoint {

@@ -36,3 +36,7 @@ training-cache/massive-2/*
 !training-cache/massive-2/pretrain/
 training-cache/massive-2/pretrain/*
 !training-cache/massive-2/pretrain/samples.bin
+# PyTorch trainer: only the scripts are copied (python-train/Dockerfile.dec).
+python-train/.venv/
+python-train/checkpoints/
+**/__pycache__/

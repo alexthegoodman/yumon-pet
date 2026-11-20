@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+################################################################################
+# Yumon decoder training in PyTorch (train_dec.py) for RunPod.
+#
+# Build from the yumon-pet root (the cache, tokenizer and config live there):
+#   docker build -f python-train/Dockerfile.dec -t <image> .
+#
+# The config's `cache` and `tokenizer` must be the destinations below
+# (training-cache/massive-2/pretrain/samples.bin, yumon_bpe), and its out_dir
+# should be under /workspace so checkpoints survive the pod. Training resumes
+# from out_dir/checkpoint.pt when it exists.
+################################################################################
+ARG BASE_IMAGE=runpod/pytorch:1.0.3-cu1300-torch291-ubuntu2404
+FROM ${BASE_IMAGE}
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+WORKDIR /app
+
+COPY python-train/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Data first so code edits keep the cache layer.
+ARG CACHE=training-cache/massive-2/pretrain/samples.bin
+ARG TOKENIZER=yumon_bpe
+ARG CONFIG=configs/yumon-dec-base-pretrain-jl-ffn64-ngram-gated-runpod.json
+COPY ${CACHE} ./training-cache/massive-2/pretrain/samples.bin
+COPY ${TOKENIZER}/tokenizer.json ./yumon_bpe/tokenizer.json
+COPY ${CONFIG} ./configs/runpod.json
+
+COPY python-train/dec_data.py python-train/dec_model.py python-train/train_dec.py \
+     python-train/generate_dec.py python-train/test_dec.py ./
+
+# CPU preflight: port tests, and the cache header plus a few samples parse.
+RUN python3 test_dec.py && python3 -c "\
+from dec_data import load_cache; import json; \
+c = json.load(open('configs/runpod.json')); \
+load_cache(c['cache'], c['max_seq_len'], 64)"
+
+CMD ["python3", "train_dec.py", "--config", "configs/runpod.json", "--root", "."]

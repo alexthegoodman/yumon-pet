@@ -102,6 +102,10 @@ name = "wir_decoder"
 path = "src/bin/wir_decoder.rs"
 
 [[bin]]
+name = "import_torch_dec"
+path = "src/bin/import_torch_dec.rs"
+
+[[bin]]
 name = "eval_pixel_generator"
 path = "src/bin/eval_pixel_generator.rs"
 
@@ -151,6 +155,8 @@ cubecl = { version = "0.9", features = ["wgpu", "cuda"] }
 cubecl-common = { version = "0.9", features = ["serde"] }
 burn = { version = "0.20", features = ["autodiff", "wgpu", "cuda"] }
 burn-cubecl = { version = "0.20", default-features = false }
+# PyTorch checkpoint import (import_torch_dec).
+burn-store = { version = "0.20", default-features = false, features = ["std", "pytorch"] }
 regex = "1"
 rand = "0.8.5"
 base64 = "0.22"

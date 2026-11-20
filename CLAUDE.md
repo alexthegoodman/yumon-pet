@@ -484,3 +484,30 @@ RunPod bool element (2026-11-19): `CudaTrainBackend` / `CudaBf16TrainBackend` us
 by batch 1,500 with incoherent generations, while the same config was normal locally (6.0 at
 batch 1,500). Both CUDA aliases now use u32; unverified on RunPod until the next run. WGPU cannot
 compile u8 bools, so this was not reproducible locally.
+2026-11-20: with u32 the b16 runs (cp1, cp2) were fine, but moon (256 wide, 8 layers, b32)
+leaked again: val_loss 1.89 in batches of 32 vs 17 nats/token for the same held-out samples
+in the heatmap's batch of 3, generations degrading as loss fell. `train_code --batch-probe`
+(src/brain/batch_probe.rs; PROBE_BATCHES/SEQ/VOCAB) checks flash, the N-Grammer and a small
+decoder with the run's features for batch invariance and causality at b 1..128, seq 256,
+vocab 8192, on the training backend. Pod BATCH_PROBE=1 env runs it instead of training.
+First pod run: flash and N-Grammer batch-invariant and causal at b 1..128; the small decoder's
+rows 1+ are garbage (5e11 x RMS) at every b >= 2, row 0 fine. Bisect added (shared-weight
+matmul/Linear sweep, decoder one feature at a time); locally all pass except strided-transpose
+matmul (`matmul_t`, the known WGPU bug, reported as known-bad, not used in training).
+
+PyTorch decoder (2026-11-20): because of the CubeCL CUDA row-mixing bug, pod training of the
+decoder moves to `python-train/train_dec.py` (dec_model.py, dec_data.py, generate_dec.py,
+test_dec.py, Dockerfile.dec built from the repo root). It reads the Rust decoder config, the
+PromptReply cache and yumon_bpe, and reproduces build_moe_batch/trim_batch, Burn's AdamW
+settings and the linear LR. Ported: tied/factorized embedding, frozen JL ffn, N-Grammer,
+headwise/elementwise gates, SwiGLU, interleaved RoPE, RMSNorm 1e-6. JL maps and centroids
+are torch draws (not Rust StdRng). bf16 autocast on CUDA. val.csv logs the first 3 held-out
+rows alone vs batched. 5 tests and a CPU smoke run (resume,
+generation) passed. First pod run (moon shape, b32, checkpoints/runpod/yumon-pytorch-cp1):
+val 2.85 at step 22k, alone = batched, sane generations.
+Burn export (2026-11-20): `python-train/export_burn.py` (Burn-path state dict, metadata.json,
+parity.json) + `import_torch_dec` bin (burn-store 0.20 `pytorch` feature, direct dependency;
+burn's `store` feature lacks PytorchStore) write a normal decoder checkpoint dir for
+`yumon_portal --checkpoint`. cp1: logits within 2.6e-5 of PyTorch on WGPU, argmax all equal.
+`YUMON_PORTAL_CHECKPOINT=<dir> cargo test --release --features desktop --bin yumon_portal
+checkpoint_inference -- --nocapture` chats through the Portal responder.
