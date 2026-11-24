@@ -145,6 +145,9 @@ pub struct CodeConfig {
     pub mlp_kind: super::decoder_model::MlpKind,
     /// Engram layers (docs/ENGRAM.md); architecture "decoder-only" only.
     pub engram: Option<super::engram::EngramConfig>,
+    /// Looped core blocks (docs/LOOPED.md); architecture "decoder-only" only.
+    #[serde(rename = "loop")]
+    pub looped: Option<super::looped::LoopConfig>,
     /// Byte Latent Transformer / byte LM run (docs/BLT.md); `train_code` hands the
     /// prepared cache to `blt::run`.
     pub blt: Option<super::blt::BltConfig>,
@@ -176,7 +179,7 @@ impl Default for CodeConfig {
             token_embed_dim: None,
             router: None,
             experts: None,
-            mamba: None, shuffle: None, jl: None, ngram: None, gated_attention: Default::default(), mlp_kind: Default::default(), engram: None, blt: None, drop_hardest_deciles: 0,
+            mamba: None, shuffle: None, jl: None, ngram: None, gated_attention: Default::default(), mlp_kind: Default::default(), engram: None, looped: None, blt: None, drop_hardest_deciles: 0,
         }
     }
 }
@@ -270,6 +273,16 @@ impl CodeConfig {
             ensure!(self.architecture == CodeArchitecture::DecoderOnly, "engram requires architecture \"decoder-only\"");
             e.validate(self.n_layers)?;
         }
+        if let Some(c) = &self.looped {
+            ensure!(self.architecture == CodeArchitecture::DecoderOnly, "loop requires architecture \"decoder-only\"");
+            let mut before: Vec<(&str, usize)> = Vec::new();
+            if let Some(n) = &self.ngram { before.extend(n.layers.iter().map(|&l| ("ngram", l))); }
+            if let Some(e) = &self.engram { before.extend(e.layers.iter().map(|&l| ("engram", l))); }
+            if let Some(r) = self.jl.as_ref().filter(|j| j.active()).and_then(|j| j.site(super::jl::JlSite::Residual)) {
+                before.push(("residual jl", r.from_layer));
+            }
+            c.validate(self.n_layers, &before)?;
+        }
         ensure!(self.gated_attention.is_none() || self.architecture == CodeArchitecture::DecoderOnly,
             "gated_attention requires architecture \"decoder-only\"");
         ensure!(self.mlp_kind.is_swiglu() || self.architecture == CodeArchitecture::DecoderOnly,
@@ -277,8 +290,8 @@ impl CodeConfig {
         if let Some(blt) = &self.blt {
             ensure!(self.architecture == CodeArchitecture::DecoderOnly, "blt requires architecture \"decoder-only\"");
             ensure!(self.jl.is_none() && self.ngram.is_none() && self.adaptive_loss.is_none() && self.optimizer.is_none()
-                && self.gated_attention.is_none() && self.mlp_kind.is_swiglu() && self.engram.is_none(),
-                "blt runs take no jl, ngram, engram, gated_attention, mlp_kind, adaptive_loss or optimizer section");
+                && self.gated_attention.is_none() && self.mlp_kind.is_swiglu() && self.engram.is_none() && self.looped.is_none(),
+                "blt runs take no jl, ngram, engram, loop, gated_attention, mlp_kind, adaptive_loss or optimizer section");
             blt.validate(self)?;
         }
         Ok(())

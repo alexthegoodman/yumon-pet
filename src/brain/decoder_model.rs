@@ -23,6 +23,7 @@ use super::{
     jl::{JlProjection, JlSet, JlSite},
     ngrammer::{NgramConfig, NgramLayer},
     engram::{EngramConfig, EngramLayer, EngramState},
+    looped::{self, LoopConfig, LoopStep},
     model::{GenerationResult, MLP, MLPConfig, RMSNorm, RMSNormConfig, Relu2Mlp, TEMPERATURE, TOP_K},
     samples::{Action, CardinalDir, TrainingStage},
     tokenizer::{BOS_TOKEN, EOS_TOKEN, PAD_TOKEN},
@@ -682,6 +683,9 @@ pub struct YumonDecBrainConfig {
     /// Engram layers (engram.rs).
     #[config(default = "None")]
     pub engram: Option<EngramConfig>,
+    /// Looped core blocks (looped.rs, docs/LOOPED.md).
+    #[config(default = "None")]
+    pub looped: Option<LoopConfig>,
 }
 
 /// Widths of one block: residual, MLP hidden, per-head attention, MLP input.
@@ -698,6 +702,22 @@ impl YumonDecBrainConfig {
     /// Index into `YumonDecBrain.engram` of the layer before block `layer`.
     fn engram_index(&self, layer: usize) -> Option<usize> {
         self.engram.as_ref().and_then(|e| e.layers.iter().position(|&l| l == layer))
+    }
+    /// Block applications in order (each block once without a loop).
+    pub fn loop_steps(&self) -> Vec<LoopStep> { looped::steps(self.looped.as_ref(), self.n_layers) }
+    /// Blocks something sits before (N-Grammer, Engram, residual JL), for loop validation.
+    fn layers_before(&self) -> Vec<(&'static str, usize)> {
+        let mut out: Vec<(&'static str, usize)> = Vec::new();
+        if let Some(n) = &self.ngram { out.extend(n.layers.iter().map(|&l| ("ngram", l))); }
+        if let Some(e) = &self.engram { out.extend(e.layers.iter().map(|&l| ("engram", l))); }
+        if let Some(from) = self.jl_from(JlSite::Residual) { out.push(("residual jl", from)); }
+        out
+    }
+    pub fn validate_loop(&self) -> anyhow::Result<()> {
+        match &self.looped {
+            Some(c) => c.validate(self.n_layers, &self.layers_before()),
+            None => Ok(()),
+        }
     }
     /// The active map at `site`.
     pub fn jl_site(&self, site: JlSite) -> Option<&crate::brain::jl::JlConfig> {
@@ -760,6 +780,7 @@ impl YumonDecBrainConfig {
         if let Some(e) = &self.engram {
             e.validate(self.n_layers).expect("invalid engram config");
         }
+        self.validate_loop().expect("invalid loop config");
         let linear = |from: usize, to: usize| LinearConfig::new(from, to).with_bias(false).init(device);
         let mut jl = Vec::new();
         if let Some(set) = self.active_jl() {
@@ -900,6 +921,7 @@ impl<B: FlashAttention> YumonDecBrain<B> {
     /// (MLP input, MLP output) as run. No dropout. `mlps` is indexed by layer.
     pub fn forward_probe(&self, tokens: Tensor<B, 2, Int>, mlps: &[Option<WirMlp<B>>])
         -> (Tensor<B, 3>, Vec<(Tensor<B, 3>, Tensor<B, 3>)>) {
+        assert!(self.config.looped.is_none(), "forward_probe traces one application per block; this model is looped");
         let [_, seq] = tokens.dims();
         let ropes = self.ropes(seq, &tokens.device());
         let mut x = self.embed(tokens.clone());
@@ -979,11 +1001,16 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         assert!(seq > 0 && seq <= self.config.max_seq_len);
         let ropes = self.ropes(seq, &x_tokens.device());
         let mut x = self.dropout.forward(self.embed(x_tokens.clone()));
-        for (layer, block) in self.blocks.iter().enumerate() {
-            x = self.residual_jl(layer, x);
-            x = self.ngram_train(layer, x, &mut None);
-            x = self.engram_train(layer, x, &x_tokens);
-            x = block.forward(x, ropes.at(layer), self.block_maps(layer));
+        let mut prelude = None;
+        for step in self.config.loop_steps() {
+            let layer = step.layer;
+            if step.pass == 0 {
+                x = self.residual_jl(layer, x);
+                x = self.ngram_train(layer, x, &mut None);
+                x = self.engram_train(layer, x, &x_tokens);
+            }
+            x = self.loop_entry(step, x, &mut prelude);
+            x = self.blocks[layer].forward(x, ropes.at(layer), self.block_maps(layer));
         }
         x = self.residual_jl(self.blocks.len(), x);
         self.rows_head(x, rows)
@@ -1069,11 +1096,16 @@ impl<B: FlashAttention> YumonDecBrain<B> {
             from: self.config.jl_from(JlSite::Residual).unwrap_or(usize::MAX),
         };
         let mut x = self.embed(tokens.clone());
-        for (layer, block) in self.blocks.iter().enumerate() {
-            x = self.residual_jl(layer, x);
-            x = self.ngram_cached(layer, x, cache);
-            x = self.engram_cached(layer, x, &tokens, cache);
-            x = block.forward_cached(x, ropes.at(layer), self.block_maps(layer), cache.layer(layer));
+        let mut prelude = None;
+        for step in self.config.loop_steps() {
+            let layer = step.layer;
+            if step.pass == 0 {
+                x = self.residual_jl(layer, x);
+                x = self.ngram_cached(layer, x, cache);
+                x = self.engram_cached(layer, x, &tokens, cache);
+            }
+            x = self.loop_entry(step, x, &mut prelude);
+            x = self.blocks[layer].forward_cached(x, ropes.at(layer), self.block_maps(layer), cache.layer(step.slot));
         }
         x = self.residual_jl(self.blocks.len(), x);
         cache.advance(t);
@@ -1112,6 +1144,20 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let (x, state) = self.engram[i].forward(x, tokens.clone(), slot.take());
         *slot = Some(state);
         x
+    }
+
+    /// At the first core block: keeps the prelude output on pass 0, injects it on later passes.
+    fn loop_entry(&self, step: LoopStep, x: Tensor<B, 3>, prelude: &mut Option<Tensor<B, 3>>) -> Tensor<B, 3> {
+        let Some(c) = &self.config.looped else { return x };
+        if step.layer != c.core[0] { return x; }
+        if step.pass == 0 {
+            if c.passes > 1 && c.inject != looped::LoopInject::None { *prelude = Some(x.clone()); }
+            return x;
+        }
+        match prelude {
+            Some(e) => looped::inject(c.inject, x, e.clone()),
+            None => x,
+        }
     }
 
     /// The JL map block `layer` applies itself.
@@ -1159,11 +1205,16 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let ropes = self.ropes(seq, &tokens.device());
         let mut x = self.dropout.forward(self.embed(tokens.clone()));
         let mut aux = None;
-        for (layer, block) in self.blocks.iter().enumerate() {
-            x = self.residual_jl(layer, x);
-            x = self.ngram_train(layer, x, &mut aux);
-            x = self.engram_train(layer, x, &tokens);
-            x = block.forward(x, ropes.at(layer), self.block_maps(layer));
+        let mut prelude = None;
+        for step in self.config.loop_steps() {
+            let layer = step.layer;
+            if step.pass == 0 {
+                x = self.residual_jl(layer, x);
+                x = self.ngram_train(layer, x, &mut aux);
+                x = self.engram_train(layer, x, &tokens);
+            }
+            x = self.loop_entry(step, x, &mut prelude);
+            x = self.blocks[layer].forward(x, ropes.at(layer), self.block_maps(layer));
         }
         x = self.residual_jl(self.blocks.len(), x);
         (self.head(x), aux.unwrap_or_else(|| Tensor::zeros([1], &device)))
@@ -1179,11 +1230,16 @@ impl<B: FlashAttention> YumonDecBrain<B> {
             from: self.config.jl_from(JlSite::Residual).unwrap_or(usize::MAX),
         };
         let mut x = self.embed(tokens.clone());
-        for (layer, block) in self.blocks.iter().enumerate() {
-            x = self.residual_jl(layer, x);
-            x = self.ngram_cached(layer, x, cache);
-            x = self.engram_cached(layer, x, &tokens, cache);
-            x = block.forward_cached(x, ropes.at(layer), self.block_maps(layer), cache.layer(layer));
+        let mut prelude = None;
+        for step in self.config.loop_steps() {
+            let layer = step.layer;
+            if step.pass == 0 {
+                x = self.residual_jl(layer, x);
+                x = self.ngram_cached(layer, x, cache);
+                x = self.engram_cached(layer, x, &tokens, cache);
+            }
+            x = self.loop_entry(step, x, &mut prelude);
+            x = self.blocks[layer].forward_cached(x, ropes.at(layer), self.block_maps(layer), cache.layer(step.slot));
         }
         x = self.residual_jl(self.blocks.len(), x);
         cache.advance(t);
@@ -1191,7 +1247,8 @@ impl<B: FlashAttention> YumonDecBrain<B> {
     }
 
     pub fn new_kv_cache(&self, device: &B::Device) -> KvCache<B> {
-        let cache = KvCache::new(self.blocks.len(), self.config.max_seq_len,
+        let slots = looped::kv_slots(self.config.looped.as_ref(), self.blocks.len());
+        let cache = KvCache::new(slots, self.config.max_seq_len,
             self.config.embed_dim / self.config.attn_heads, device);
         match self.config.narrow_head_dim() {
             Some(hd) => cache.with_narrow_rope(RopeTables::new(self.config.max_seq_len, hd, device)),
@@ -1200,7 +1257,8 @@ impl<B: FlashAttention> YumonDecBrain<B> {
     }
 
     pub fn new_kv_cache_mrope(&self, coords: &[Vec<(f32, f32, f32)>], device: &B::Device) -> KvCache<B> {
-        let cache = KvCache::new_mrope(self.blocks.len(), coords,
+        let slots = looped::kv_slots(self.config.looped.as_ref(), self.blocks.len());
+        let cache = KvCache::new_mrope(slots, coords,
             self.config.embed_dim / self.config.attn_heads, device);
         match self.config.narrow_head_dim() {
             Some(hd) => cache.with_narrow_rope(RopeTables::new_mrope(coords, hd, device)),
@@ -1307,6 +1365,8 @@ pub struct DecMetadata {
     pub mlp_kind: MlpKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engram: Option<EngramConfig>,
+    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
+    pub looped: Option<LoopConfig>,
 }
 impl DecMetadata {
     pub fn config(&self) -> YumonDecBrainConfig {
@@ -1327,6 +1387,7 @@ impl DecMetadata {
             gated_attention: self.gated_attention,
             mlp_kind: self.mlp_kind,
             engram: self.engram.clone(),
+            looped: self.looped.clone(),
         }
     }
 }
@@ -1848,6 +1909,7 @@ mod tests {
             gated_attention: AttnGate::None,
             mlp_kind: MlpKind::Swiglu,
             engram: None,
+            looped: None,
         };
         model.save(path.to_str().unwrap(), &tokenizer, &meta).unwrap();
         let (restored, tok, restored_config) =
@@ -2076,6 +2138,81 @@ mod tests {
             let restored: YumonDecBrain<Inner> = config.init(&device).load_record(record);
             assert_close(values(restored.forward(tensor(&ids))), full, 1e-6, &format!("engram roundtrip {what}"));
         }
+    }
+
+    /// One pass is the plain model; a whole-stack loop with no injection is the plain
+    /// model with its blocks repeated; looped cached decoding matches the full forward
+    /// (each inject mode, with N-Grammer, Engram and a residual JL map before the core);
+    /// no new weights; gradients flow through BalancedCheckpointing; metadata keeps `loop`.
+    #[test]
+    fn looped_core_schedule_cache_and_metadata() {
+        let device = Default::default();
+        let ids: Vec<i32> = (0..14).map(|i| 4 + (i * 5) % 28).collect();
+        let tensor = |ids: &[i32]| Tensor::<Inner, 2, Int>::from_ints(TensorData::new(ids.to_vec(), [1, ids.len()]), &device);
+        let base = || tiny_config().with_max_seq_len(16).with_n_layers(4);
+        let spec = |s: &str| LoopConfig::parse(s).unwrap();
+
+        let plain: YumonDecBrain<Inner> = base().init(&device);
+        let mut one = plain.clone();
+        one.config.0.looped = spec("1x1-2");
+        assert_eq!(values(one.forward(tensor(&ids))), values(plain.forward(tensor(&ids))), "one pass");
+        let mut twice = plain.clone();
+        twice.config.0.looped = spec("2x1-2");
+        assert!(values(twice.forward(tensor(&ids))).iter().zip(values(plain.forward(tensor(&ids))))
+            .any(|(a, b)| (a - b).abs() > 1e-4), "second pass has no effect");
+
+        let mut looped = plain.clone();
+        looped.config.0.looped = spec("2x0-3:none");
+        let mut unrolled = plain.clone();
+        unrolled.config.0.n_layers = 8;
+        unrolled.blocks = plain.blocks.iter().chain(&plain.blocks).cloned().collect();
+        assert_close(values(looped.forward(tensor(&ids))), values(unrolled.forward(tensor(&ids))), 1e-6, "whole-stack loop = repeated blocks");
+
+        let small_engram = || { let mut e = EngramConfig::parse("3x2x4@2").unwrap().unwrap(); e.table_rows = 37; e.kernel = 3; e };
+        let configs = vec![
+            base().with_looped(spec("2x1-2")),
+            base().with_looped(spec("3x1-3:add")),
+            base().with_looped(spec("2x0-1:none")),
+            base().with_ngram(NgramConfig::parse("8x2@0,3").unwrap()).with_engram(Some(small_engram()))
+                .with_jl(JlSet::parse("residual:8@2").ok()).with_gated_attention(AttnGate::Elementwise)
+                .with_tie_embeddings(true).with_token_embed_dim(Some(24)).with_looped(spec("2x2-2")),
+        ];
+        for config in configs {
+            let what = config.looped.as_ref().unwrap().tag();
+            let mut model: YumonDecBrain<Inner> = config.init(&device);
+            for (i, layer) in model.engram.iter_mut().enumerate() { layer.randomize_value(20 + i as u64); }
+            let mut flat = config.clone();
+            flat.looped = None;
+            assert_eq!(config.param_count(), flat.param_count(), "{what}: loop adds weights");
+            assert_eq!(model.num_params(), config.param_count(), "{what}");
+            let full = values(model.forward(tensor(&ids)));
+            let mut cache = model.new_kv_cache(&device);
+            let mut cached = Vec::new();
+            let mut start = 0;
+            for n in [4, 1, 1, 3, 1, 2, 2] {
+                cached.extend(values(model.forward_cached(tensor(&ids[start..start + n]), &mut cache)));
+                start += n;
+            }
+            assert_close(cached, full, 1e-4, &format!("cached logits {what}"));
+        }
+        assert!(std::panic::catch_unwind(|| base().with_ngram(NgramConfig::parse("8x2@2").unwrap())
+            .with_looped(spec("2x1-3")).init::<Inner>(&Default::default())).is_err(), "ngram inside the core");
+
+        let config = base().with_looped(spec("2x1-2"));
+        let model: YumonDecBrain<Balanced> = config.init(&device);
+        let logits = model.forward(Tensor::from_ints([[1, 4, 5, 6, 7, 8]], &device));
+        let grads = logits.powf_scalar(2.0).mean().backward();
+        for block in &model.blocks {
+            assert!(block.q.weight.grad(&grads).is_some(), "every block gets a gradient");
+        }
+
+        let mut meta: serde_json::Value = serde_json::from_str(r#"{"dropout_rate":0.0,"vocab_size":32,"epochs_trained":0,
+            "final_loss":0.0,"batch_size":1,"training_stage":"Language","embed_dim":16,"hidden_units":256,"n_layers":4,
+            "attn_heads":2,"ff_dim":32,"max_seq_len":16}"#).unwrap();
+        meta["loop"] = serde_json::json!({ "core": [1, 2], "passes": 2 });
+        let meta: DecMetadata = serde_json::from_value(meta).unwrap();
+        assert_eq!(meta.config().looped, spec("2x1-2"));
+        assert!(serde_json::to_string(&meta).unwrap().contains(r#""loop":{"core":[1,2],"passes":2,"inject":"add_norm"}"#));
     }
 
     /// Row ids stay inside each head's table, the hash depends only on the last

@@ -278,6 +278,8 @@ pub struct RunConfig {
     pub mlp_kind: MlpKind,
     /// Decoder-only Engram layers (brain::engram).
     pub engram: Option<crate::brain::engram::EngramConfig>,
+    /// Decoder-only looped core (brain::looped).
+    pub looped: Option<crate::brain::looped::LoopConfig>,
 }
 
 /// Number of held-out prompts run through the model every time we do a
@@ -618,6 +620,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
                 + &config.jl.as_ref().map_or(String::new(), |j| j.tag())
                 + &config.ngram.as_ref().map_or(String::new(), |n| n.tag())
                 + &config.engram.as_ref().map_or(String::new(), |e| e.tag())
+                + &config.looped.as_ref().map_or(String::new(), |c| c.tag())
                 + config.gated_attention.tag()
                 + config.mlp_kind.tag()
                 + if config.tie_embeddings { "_tied" } else { "" },
@@ -649,6 +652,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
             gated_attention: config.gated_attention,
             mlp_kind: config.mlp_kind,
             engram: config.engram.clone(),
+            looped: config.looped.clone(),
         };
         let run_dir = config.out_dir.join(&run.name);
         std::fs::create_dir_all(&run_dir)?;
@@ -663,7 +667,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
         let device = <TrainBackend as Backend>::Device::default();
         if config.adaptive_loss.is_some() || config.jl.is_some() || config.ngram.is_some() || !config.gated_attention.is_none()
             || !config.mlp_kind.is_swiglu()
-            || config.engram.is_some() {
+            || config.engram.is_some() || config.looped.is_some() {
             // Adaptive-loss and JL experiment arms must share initialization and dropout streams.
             <TrainBackend as Backend>::seed(&device, config.seed);
         }
@@ -1547,6 +1551,7 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
             .with_gated_attention(run_cfg.gated_attention)
             .with_mlp_kind(run_cfg.mlp_kind)
             .with_engram(run_cfg.engram.clone())
+            .with_looped(run_cfg.looped.clone())
             .with_tie_embeddings(run_cfg.tie_embeddings)
             .with_token_embed_dim(run_cfg.token_embed_dim);
         println!("Decoder-only: {:.2}M parameters, flash attention, BalancedCheckpointing{}.",
@@ -1562,7 +1567,7 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
             && saved.attn_heads == config.attn_heads && saved.max_seq_len == config.max_seq_len
             && saved.jl == config.jl && saved.ngram == config.ngram && saved.token_embed_dim == config.token_embed_dim
             && saved.gated_attention == config.gated_attention && saved.mlp_kind == config.mlp_kind
-            && saved.engram == config.engram;
+            && saved.engram == config.engram && saved.looped == config.looped;
         // Decoder runs named `_tied` before tying existed hold untied weights.
         let same_tie = |saved: &YumonDecBrainConfig| -> Result<()> {
             anyhow::ensure!(saved.tie_embeddings == config.tie_embeddings,
@@ -1590,6 +1595,10 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
         if let Some(e) = &config.engram {
             println!("Engram: orders 2..={} x {} heads x {} dims, ~{} rows per head, before blocks {:?}, {} weights.",
                 e.max_ngram, e.heads, e.head_dim, e.table_rows, e.layers, config.engram_param_count());
+        }
+        if let Some(c) = &config.looped {
+            println!("Looped: blocks {}-{} run {} times ({:?} inject), {} block applications from {} blocks.",
+                c.core[0], c.core[1], c.passes, c.inject, c.applications(config.n_layers), config.n_layers);
         }
         if !config.mlp_kind.is_swiglu() {
             println!("Squared-ReLU MLPs: {} hidden units per block.", config.ff_dim);
@@ -1636,6 +1645,7 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
             gated_attention: self.config.gated_attention,
             mlp_kind:       self.config.mlp_kind,
             engram:         self.config.engram.clone(),
+            looped:         self.config.looped.clone(),
             tie_embeddings: self.config.tie_embeddings,
             token_embed_dim: self.config.token_embed_dim,
         };
@@ -2631,6 +2641,7 @@ fn generate_run_configs(batch_size_option: usize, architecture: Architecture) ->
                                     gated_attention: AttnGate::None,
                                     mlp_kind: MlpKind::Swiglu,
                                     engram: None,
+                                    looped: None,
                                 });
                             }
                         }

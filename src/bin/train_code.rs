@@ -51,6 +51,10 @@ fn main() -> anyhow::Result<()> {
         /// Keeps the config's table_rows, kernel and seed.
         #[arg(long)]
         engram: Option<String>,
+        /// Loop arm (docs/LOOPED.md): `none` or `PxA-B[:inject]` (passes, first-last core
+        /// block, inject none | add | add_norm), e.g. `2x2-5`.
+        #[arg(long = "loop")]
+        looped: Option<String>,
         /// Gated attention arm (docs/GATED_ATTENTION.md): none | headwise | elementwise.
         #[arg(long)]
         gate: Option<String>,
@@ -118,6 +122,10 @@ fn main() -> anyhow::Result<()> {
             arm.seed = base.seed;
         }
         config.engram = arm;
+        config.validate()?;
+    }
+    if let Some(spec) = &args.looped {
+        config.looped = yumon_pet::brain::looped::LoopConfig::parse(spec)?;
         config.validate()?;
     }
     if let Some(spec) = &args.gate {

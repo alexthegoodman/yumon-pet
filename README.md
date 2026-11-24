@@ -274,6 +274,17 @@ older checkpoints still load.
 cargo run --release --bin train_code -- --config configs/yumon-dec-base-pretrain-jl-ffn64-ngram-gated-engram-local.json
 ```
 
+### Looped core (experimental, decoder-only)
+
+An optional `loop` section ([design](docs/LOOPED.md), `src/brain/looped.rs`) runs blocks
+`core[0]..=core[1]` `passes` times with shared weights; the prelude output is re-injected before each
+later pass (`inject`: none | add | add_norm). No new weights. N-Grammer, Engram and a residual JL map
+must sit outside the core. `--loop PxA-B[:inject]` or `--loop none` picks the arm; run names gain `_loop...`.
+
+```sh
+cargo run --release --bin train_code -- --config configs/yumon-dec-base-pretrain-jl-ffn64-ngram-gated-engram-loop-local.json
+```
+
 ### Gated attention (experimental, decoder-only)
 
 `"gated_attention": "headwise" | "elementwise"` ([design](docs/GATED_ATTENTION.md), after Qiu

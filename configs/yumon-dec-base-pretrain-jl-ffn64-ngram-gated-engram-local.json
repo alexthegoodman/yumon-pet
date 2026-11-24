@@ -33,8 +33,7 @@
   "ngram": {
     "layers": [
       0,
-      3,
-      5
+      3
     ],
     "num_clusters": 64,
     "heads": 8,
@@ -44,8 +43,7 @@
   "gated_attention": "elementwise",
   "engram": {
     "layers": [
-      1,
-      4
+      1
     ],
     "max_ngram": 3,
     "heads": 8,

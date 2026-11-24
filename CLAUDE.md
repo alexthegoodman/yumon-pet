@@ -540,3 +540,12 @@ ids + conv inputs. Burn 0.20 Int `remainder` on WGPU is wrong for large values, 
 x - (x / p) * p. Config `yumon-dec-base-pretrain-jl-ffn64-ngram-gated-engram-local.json` (26.80M,
 21.19M Engram). Tests and a smoke run with resume passed; real runs are Alex's. Not in python-train.
 `swarm` `cargo check` currently fails inside burn-store 0.20.1 (pytorch lazy_data.rs), unrelated.
+
+Looped core (2026-11-24): see docs/LOOPED.md. Decoder-only config section `loop` (`src/brain/looped.rs`;
+`train_code --loop PxA-B[:inject]`, `none` = baseline): blocks A..=B run P times with shared weights, prelude
+output re-injected before later passes (`add_norm` default = x + e rescaled to x's RMS; `add`, `none`). No new
+weights and no record change; metadata key `loop`. N-Grammer/Engram/residual JL must not sit inside the core
+(at A they run once). Each (block, pass) has its own KV slot (`looped::steps`, `kv_slots`); `forward_probe`
+refuses looped models. Config `yumon-dec-base-pretrain-jl-ffn64-ngram-gated-engram-loop-local.json` (core 2-5 x2,
+N-Grammer @0, Engram 4 heads x 16,384 rows @1, 6.63M). UHD 770: 64-66 s per 50 batches unlooped vs 72-82 looped.
+Tests and smoke runs passed; real runs are Alex's.

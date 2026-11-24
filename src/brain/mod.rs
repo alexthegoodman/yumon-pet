@@ -5,6 +5,7 @@ pub mod decoder_model;
 pub mod jl;
 pub mod ngrammer;
 pub mod engram;
+pub mod looped;
 pub mod batch_probe;
 pub mod blt;
 pub use decoder_model::KvCache;
