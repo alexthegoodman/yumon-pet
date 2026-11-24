@@ -93,6 +93,7 @@ fn code_curriculum_gpu_all_architectures_resume_and_causal_targets() -> Result<(
             ngram: None,
             gated_attention: Default::default(),
             mlp_kind: Default::default(),
+            engram: None,
         };
         let path = directory.join(&run.name);
         std::fs::create_dir_all(&path)?;

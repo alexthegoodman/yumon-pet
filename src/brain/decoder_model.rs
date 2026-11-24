@@ -22,6 +22,7 @@ use super::{
     flash_attn::backend::{FlashAttention, causal_flash_attention},
     jl::{JlProjection, JlSet, JlSite},
     ngrammer::{NgramConfig, NgramLayer},
+    engram::{EngramConfig, EngramLayer, EngramState},
     model::{GenerationResult, MLP, MLPConfig, RMSNorm, RMSNormConfig, Relu2Mlp, TEMPERATURE, TOP_K},
     samples::{Action, CardinalDir, TrainingStage},
     tokenizer::{BOS_TOKEN, EOS_TOKEN, PAD_TOKEN},
@@ -242,13 +243,15 @@ pub struct KvCache<B: Backend> {
     narrow_rope: Option<RopeTables<B>>,
     /// Last cluster ids per head of each N-Grammer layer ([1, heads]), for the next chunk's first bigram.
     ngram_last: Vec<Option<Tensor<B, 2, Int>>>,
+    /// Last token ids and conv inputs of each Engram layer.
+    engram: Vec<Option<EngramState<B>>>,
 }
 impl<B: Backend> KvCache<B> {
     pub fn new(layers: usize, max_seq_len: usize, head_dim: usize, device: &B::Device) -> Self {
-        Self { layers: (0..layers).map(|_| None).collect(), len: 0, rope: RopeTables::new(max_seq_len, head_dim, device), narrow_rope: None, ngram_last: Vec::new() }
+        Self { layers: (0..layers).map(|_| None).collect(), len: 0, rope: RopeTables::new(max_seq_len, head_dim, device), narrow_rope: None, ngram_last: Vec::new(), engram: Vec::new() }
     }
     pub fn new_mrope(layers: usize, coords: &[Vec<(f32, f32, f32)>], head_dim: usize, device: &B::Device) -> Self {
-        Self { layers: (0..layers).map(|_| None).collect(), len: 0, rope: RopeTables::new_mrope(coords, head_dim, device), narrow_rope: None, ngram_last: Vec::new() }
+        Self { layers: (0..layers).map(|_| None).collect(), len: 0, rope: RopeTables::new_mrope(coords, head_dim, device), narrow_rope: None, ngram_last: Vec::new(), engram: Vec::new() }
     }
     pub(super) fn with_narrow_rope(mut self, rope: RopeTables<B>) -> Self {
         self.narrow_rope = Some(rope);
@@ -263,6 +266,10 @@ impl<B: Backend> KvCache<B> {
     fn ngram_slot(&mut self, index: usize) -> &mut Option<Tensor<B, 2, Int>> {
         if self.ngram_last.len() <= index { self.ngram_last.resize_with(index + 1, || None); }
         &mut self.ngram_last[index]
+    }
+    fn engram_slot(&mut self, index: usize) -> &mut Option<EngramState<B>> {
+        if self.engram.len() <= index { self.engram.resize_with(index + 1, || None); }
+        &mut self.engram[index]
     }
     pub(super) fn advance(&mut self, len: usize) { self.len += len; }
     pub fn len(&self) -> usize { self.len }
@@ -474,6 +481,9 @@ pub struct YumonDecBrain<B: Backend> {
     /// `mlp` is then an unused width-1 placeholder. Last field, so older records load
     /// through the shorter layouts below.
     relu2_mlps: Vec<Relu2Mlp<B>>,
+    /// Engram layers (config.engram), in layer order. Last field, so older records
+    /// load as `Relu2DecBrain`.
+    engram: Vec<EngramLayer<B>>,
 }
 
 /// Tied-head logits `x E^T`: x [batch, seq, d], table E [vocab, d].
@@ -485,6 +495,23 @@ pub(crate) fn tied_logits<B: Backend>(x: Tensor<B, 3>, table: Tensor<B, 2>) -> T
     let [vocab, _] = table.dims();
     let table_t = table.transpose().reshape([d * vocab]).reshape([d, vocab]);
     x.reshape([batch * seq, d]).matmul(table_t).reshape([batch, seq, vocab])
+}
+
+/// Record layout before Engram layers (with squared-ReLU MLPs).
+#[derive(Module, Debug)]
+struct Relu2DecBrain<B: Backend> {
+    config: Ignored<YumonDecBrainConfig>,
+    embedding: Embedding<B>,
+    blocks: Vec<DecBlock<B>>,
+    norm: RMSNorm<B>,
+    dropout: Dropout,
+    token_head: Linear<B>,
+    jl: Vec<JlProjection<B>>,
+    embed_in: Option<Linear<B>>,
+    head_down: Option<Linear<B>>,
+    ngram: Vec<NgramLayer<B>>,
+    attn_gates: Vec<Linear<B>>,
+    relu2_mlps: Vec<Relu2Mlp<B>>,
 }
 
 /// Record layout before squared-ReLU MLPs (with attention gates).
@@ -557,7 +584,8 @@ struct LegacyDecBrain<B: Backend> {
 
 /// Loads a record; the config picks the layout. A shorter layout also reads newer
 /// records whose trailing fields are empty (bincode ignores the trailing bytes), so
-/// the full layout is only needed with squared-ReLU MLPs, `GatedDecBrain` with
+/// the full layout is only needed with Engram layers, `Relu2DecBrain` with
+/// squared-ReLU MLPs, `GatedDecBrain` with
 /// attention gates, `NgramDecBrain` with
 /// N-Grammer layers, `ProjDecBrain` with embedding projections, `JlDecBrain` with JL
 /// maps, and `LegacyDecBrain` otherwise. (Try-then-fall-back is not an option:
@@ -565,15 +593,24 @@ struct LegacyDecBrain<B: Backend> {
 fn load_dec_record<B: Backend, R: Recorder<B>>(recorder: &R, args: R::LoadArgs,
     config: &YumonDecBrainConfig, device: &B::Device) -> Result<YumonDecBrainRecord<B>> {
     let err = |e| anyhow::anyhow!("load: {e:?}");
-    if !config.mlp_kind.is_swiglu() {
+    if config.engram.is_some() {
         return recorder.load(args, device).map_err(err);
+    }
+    if !config.mlp_kind.is_swiglu() {
+        let old = recorder.load::<Relu2DecBrainRecord<B>>(args, device).map_err(err)?;
+        return Ok(YumonDecBrainRecord {
+            config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
+            dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: old.embed_in,
+            head_down: old.head_down, ngram: old.ngram, attn_gates: old.attn_gates, relu2_mlps: old.relu2_mlps,
+            engram: Vec::new(),
+        });
     }
     if !config.gated_attention.is_none() {
         let old = recorder.load::<GatedDecBrainRecord<B>>(args, device).map_err(err)?;
         return Ok(YumonDecBrainRecord {
             config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
             dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: old.embed_in,
-            head_down: old.head_down, ngram: old.ngram, attn_gates: old.attn_gates, relu2_mlps: Vec::new(),
+            head_down: old.head_down, ngram: old.ngram, attn_gates: old.attn_gates, relu2_mlps: Vec::new(), engram: Vec::new(),
         });
     }
     if config.active_ngram().is_some() {
@@ -581,7 +618,7 @@ fn load_dec_record<B: Backend, R: Recorder<B>>(recorder: &R, args: R::LoadArgs,
         return Ok(YumonDecBrainRecord {
             config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
             dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: old.embed_in,
-            head_down: old.head_down, ngram: old.ngram, attn_gates: Vec::new(), relu2_mlps: Vec::new(),
+            head_down: old.head_down, ngram: old.ngram, attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(),
         });
     }
     if config.embed_in_dims().is_some() || config.head_down_dims().is_some() {
@@ -589,20 +626,20 @@ fn load_dec_record<B: Backend, R: Recorder<B>>(recorder: &R, args: R::LoadArgs,
         return Ok(YumonDecBrainRecord {
             config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
             dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: old.embed_in,
-            head_down: old.head_down, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(),
+            head_down: old.head_down, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(),
         });
     }
     if config.active_jl().is_some() {
         let old = recorder.load::<JlDecBrainRecord<B>>(args, device).map_err(err)?;
         return Ok(YumonDecBrainRecord {
             config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
-            dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: None, head_down: None, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(),
+            dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: None, head_down: None, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(),
         });
     }
     let old = recorder.load::<LegacyDecBrainRecord<B>>(args, device).map_err(err)?;
     Ok(YumonDecBrainRecord {
         config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
-        dropout: old.dropout, token_head: old.token_head, jl: Vec::new(), embed_in: None, head_down: None, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(),
+        dropout: old.dropout, token_head: old.token_head, jl: Vec::new(), embed_in: None, head_down: None, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(),
     })
 }
 #[derive(Config, Debug)]
@@ -642,6 +679,9 @@ pub struct YumonDecBrainConfig {
     /// Block MLP (`MlpKind`).
     #[config(default = "MlpKind::Swiglu")]
     pub mlp_kind: MlpKind,
+    /// Engram layers (engram.rs).
+    #[config(default = "None")]
+    pub engram: Option<EngramConfig>,
 }
 
 /// Widths of one block: residual, MLP hidden, per-head attention, MLP input.
@@ -654,6 +694,10 @@ impl YumonDecBrainConfig {
     /// Index into `YumonDecBrain.ngram` of the layer before block `layer`.
     fn ngram_index(&self, layer: usize) -> Option<usize> {
         self.active_ngram().and_then(|n| n.layers.iter().position(|&l| l == layer))
+    }
+    /// Index into `YumonDecBrain.engram` of the layer before block `layer`.
+    fn engram_index(&self, layer: usize) -> Option<usize> {
+        self.engram.as_ref().and_then(|e| e.layers.iter().position(|&l| l == layer))
     }
     /// The active map at `site`.
     pub fn jl_site(&self, site: JlSite) -> Option<&crate::brain::jl::JlConfig> {
@@ -712,6 +756,9 @@ impl YumonDecBrainConfig {
         }
         if let Some(ng) = &self.ngram {
             ng.validate(self.n_layers, |l| self.width_at(l)).expect("invalid ngram config");
+        }
+        if let Some(e) = &self.engram {
+            e.validate(self.n_layers).expect("invalid engram config");
         }
         let linear = |from: usize, to: usize| LinearConfig::new(from, to).with_bias(false).init(device);
         let mut jl = Vec::new();
@@ -781,6 +828,9 @@ impl YumonDecBrainConfig {
                     Relu2Mlp::new(w.mlp_in, w.ff, w.width, 0.02, device)
                 }).collect()
             },
+            engram: self.engram.as_ref().map_or_else(Vec::new, |e| {
+                (0..e.layers.len()).map(|i| EngramLayer::new(e, self.width_at(e.layers[i]), self.vocab_size, i, device)).collect()
+            }),
         }
     }
     /// Weights in block `w`'s MLP (with the width-1 placeholder for relu2).
@@ -815,7 +865,16 @@ impl YumonDecBrainConfig {
         let projections: usize = [self.embed_in_dims(), self.head_down_dims()].into_iter().flatten()
             .map(|(from, to)| from * to).sum();
         v * self.effective_token_embed_dim() + projections + blocks + out + head + self.jl_param_count() + self.ngram_param_count()
-            + self.gate_param_count()
+            + self.gate_param_count() + self.engram_param_count()
+    }
+    /// Weights in the Engram layers (tables, projections, norms, convs).
+    pub fn engram_param_count(&self) -> usize {
+        self.engram.as_ref().map_or(0, |e| {
+            e.layers.iter().zip(e.primes()).map(|(&l, ps)| {
+                let w = self.width_at(l);
+                ps.iter().sum::<usize>() * e.head_dim + 2 * e.memory_dim() * w + 3 * w + e.kernel * w
+            }).sum()
+        })
     }
     /// Weights in the JL maps (frozen unless jl.trainable).
     pub fn jl_param_count(&self) -> usize {
@@ -843,11 +902,12 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         -> (Tensor<B, 3>, Vec<(Tensor<B, 3>, Tensor<B, 3>)>) {
         let [_, seq] = tokens.dims();
         let ropes = self.ropes(seq, &tokens.device());
-        let mut x = self.embed(tokens);
+        let mut x = self.embed(tokens.clone());
         let mut trace = Vec::with_capacity(self.blocks.len());
         for (layer, block) in self.blocks.iter().enumerate() {
             x = self.residual_jl(layer, x);
             x = self.ngram_train(layer, x, &mut None);
+            x = self.engram_train(layer, x, &tokens);
             let (next, mlp_in, mlp_out) = block.forward_probe(x, ropes.at(layer), self.block_maps(layer),
                 mlps.get(layer).and_then(Option::as_ref));
             trace.push((mlp_in, mlp_out));
@@ -918,10 +978,11 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let [_, seq] = x_tokens.dims();
         assert!(seq > 0 && seq <= self.config.max_seq_len);
         let ropes = self.ropes(seq, &x_tokens.device());
-        let mut x = self.dropout.forward(self.embed(x_tokens));
+        let mut x = self.dropout.forward(self.embed(x_tokens.clone()));
         for (layer, block) in self.blocks.iter().enumerate() {
             x = self.residual_jl(layer, x);
             x = self.ngram_train(layer, x, &mut None);
+            x = self.engram_train(layer, x, &x_tokens);
             x = block.forward(x, ropes.at(layer), self.block_maps(layer));
         }
         x = self.residual_jl(self.blocks.len(), x);
@@ -1007,10 +1068,11 @@ impl<B: FlashAttention> YumonDecBrain<B> {
             narrow: cache.next_narrow_rope(t),
             from: self.config.jl_from(JlSite::Residual).unwrap_or(usize::MAX),
         };
-        let mut x = self.embed(tokens);
+        let mut x = self.embed(tokens.clone());
         for (layer, block) in self.blocks.iter().enumerate() {
             x = self.residual_jl(layer, x);
             x = self.ngram_cached(layer, x, cache);
+            x = self.engram_cached(layer, x, &tokens, cache);
             x = block.forward_cached(x, ropes.at(layer), self.block_maps(layer), cache.layer(layer));
         }
         x = self.residual_jl(self.blocks.len(), x);
@@ -1035,6 +1097,21 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let out = self.ngram[i].forward(x, slot.take(), 0.0);
         *slot = Some(out.last);
         out.x
+    }
+
+    /// The Engram layer before block `layer`, over whole sequences.
+    fn engram_train(&self, layer: usize, x: Tensor<B, 3>, tokens: &Tensor<B, 2, Int>) -> Tensor<B, 3> {
+        let Some(i) = self.config.engram_index(layer) else { return x };
+        self.engram[i].forward(x, tokens.clone(), None).0
+    }
+    /// The Engram layer before block `layer` for cached decoding: the new tokens' n-grams
+    /// and conv taps reach back into what the previous chunk left.
+    fn engram_cached(&self, layer: usize, x: Tensor<B, 3>, tokens: &Tensor<B, 2, Int>, cache: &mut KvCache<B>) -> Tensor<B, 3> {
+        let Some(i) = self.config.engram_index(layer) else { return x };
+        let slot = cache.engram_slot(i);
+        let (x, state) = self.engram[i].forward(x, tokens.clone(), slot.take());
+        *slot = Some(state);
+        x
     }
 
     /// The JL map block `layer` applies itself.
@@ -1080,11 +1157,12 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let [_, seq] = tokens.dims();
         assert!(seq > 0 && seq <= self.config.max_seq_len);
         let ropes = self.ropes(seq, &tokens.device());
-        let mut x = self.dropout.forward(self.embed(tokens));
+        let mut x = self.dropout.forward(self.embed(tokens.clone()));
         let mut aux = None;
         for (layer, block) in self.blocks.iter().enumerate() {
             x = self.residual_jl(layer, x);
             x = self.ngram_train(layer, x, &mut aux);
+            x = self.engram_train(layer, x, &tokens);
             x = block.forward(x, ropes.at(layer), self.block_maps(layer));
         }
         x = self.residual_jl(self.blocks.len(), x);
@@ -1100,10 +1178,11 @@ impl<B: FlashAttention> YumonDecBrain<B> {
             narrow: cache.next_narrow_rope(t),
             from: self.config.jl_from(JlSite::Residual).unwrap_or(usize::MAX),
         };
-        let mut x = self.embed(tokens);
+        let mut x = self.embed(tokens.clone());
         for (layer, block) in self.blocks.iter().enumerate() {
             x = self.residual_jl(layer, x);
             x = self.ngram_cached(layer, x, cache);
+            x = self.engram_cached(layer, x, &tokens, cache);
             x = block.forward_cached(x, ropes.at(layer), self.block_maps(layer), cache.layer(layer));
         }
         x = self.residual_jl(self.blocks.len(), x);
@@ -1226,6 +1305,8 @@ pub struct DecMetadata {
     pub gated_attention: AttnGate,
     #[serde(default, skip_serializing_if = "MlpKind::is_swiglu")]
     pub mlp_kind: MlpKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engram: Option<EngramConfig>,
 }
 impl DecMetadata {
     pub fn config(&self) -> YumonDecBrainConfig {
@@ -1245,6 +1326,7 @@ impl DecMetadata {
             ngram: self.ngram.clone(),
             gated_attention: self.gated_attention,
             mlp_kind: self.mlp_kind,
+            engram: self.engram.clone(),
         }
     }
 }
@@ -1765,6 +1847,7 @@ mod tests {
             ngram: None,
             gated_attention: AttnGate::None,
             mlp_kind: MlpKind::Swiglu,
+            engram: None,
         };
         model.save(path.to_str().unwrap(), &tokenizer, &meta).unwrap();
         let (restored, tok, restored_config) =
@@ -1940,6 +2023,138 @@ mod tests {
         let record = load_dec_record(&recorder, bytes, &config, &device).unwrap();
         let restored: YumonDecBrain<Inner> = config.init(&device).load_record(record);
         assert_close(values(model.forward(input())), values(restored.forward(input())), 1e-6, "pre-ngram load");
+    }
+
+    fn engram_configs() -> Vec<YumonDecBrainConfig> {
+        let small = |spec: &str| {
+            let mut e = EngramConfig::parse(spec).unwrap().unwrap();
+            e.table_rows = 37;
+            e.kernel = 3;
+            e
+        };
+        let base = || tiny_config().with_max_seq_len(16);
+        vec![
+            base().with_engram(Some(small("3x2x4@1"))),
+            base().with_engram(Some(small("2x3x4@0,1"))),
+            // Both memories: N-Grammer before block 0, Engram before blocks 0 and 1,
+            // after a residual JL map, with gates and a tied, factorized table.
+            base().with_ngram(NgramConfig::parse("8x2@0").unwrap()).with_engram(Some(small("4x2x4@0,1")))
+                .with_jl(JlSet::parse("residual:8@1").ok()).with_gated_attention(AttnGate::Elementwise)
+                .with_tie_embeddings(true).with_token_embed_dim(Some(24)),
+        ]
+    }
+
+    /// Param count, the zero-init no-op, cached decoding with n-grams and conv taps
+    /// carried across chunks, and a checkpoint roundtrip.
+    #[test]
+    fn engram_param_count_noop_cache_and_roundtrip() {
+        let device = Default::default();
+        let recorder = BinBytesRecorder::<FullPrecisionSettings>::default();
+        let ids: Vec<i32> = (0..14).map(|i| 4 + (i * 5) % 28).collect();
+        let tensor = |ids: &[i32]| Tensor::<Inner, 2, Int>::from_ints(TensorData::new(ids.to_vec(), [1, ids.len()]), &device);
+        for config in engram_configs() {
+            let what = config.engram.as_ref().unwrap().tag();
+            let mut model: YumonDecBrain<Inner> = config.init(&device);
+            assert_eq!(model.num_params(), config.param_count(), "{what}");
+            let mut bare = model.clone();
+            bare.config.0.engram = None;
+            bare.engram.clear();
+            assert_close(values(model.forward(tensor(&ids))), values(bare.forward(tensor(&ids))), 1e-6, &format!("noop {what}"));
+            for (i, layer) in model.engram.iter_mut().enumerate() { layer.randomize_value(20 + i as u64); }
+            let full = values(model.forward(tensor(&ids)));
+            assert!(full.iter().zip(values(bare.forward(tensor(&ids)))).any(|(a, b)| (a - b).abs() > 1e-4), "{what}: no effect");
+            let mut cache = model.new_kv_cache(&device);
+            let mut cached = Vec::new();
+            let mut start = 0;
+            for n in [4, 1, 1, 3, 1, 2, 2] {
+                cached.extend(values(model.forward_cached(tensor(&ids[start..start + n]), &mut cache)));
+                start += n;
+            }
+            assert_close(cached, full.clone(), 1e-4, &format!("cached logits {what}"));
+            let bytes = recorder.record(model.clone().into_record(), ()).unwrap();
+            let record = load_dec_record(&recorder, bytes, &config, &device).unwrap();
+            let restored: YumonDecBrain<Inner> = config.init(&device).load_record(record);
+            assert_close(values(restored.forward(tensor(&ids))), full, 1e-6, &format!("engram roundtrip {what}"));
+        }
+    }
+
+    /// Row ids stay inside each head's table, the hash depends only on the last
+    /// max_ngram tokens, and a changed token moves only the n-grams that contain it.
+    #[test]
+    fn engram_hash_ids() {
+        let device = Default::default();
+        let mut e = EngramConfig::parse("3x4x2@0").unwrap().unwrap();
+        e.table_rows = 101;
+        let layer = EngramLayer::<Inner>::new(&e, 8, 8192, 0, &device);
+        let primes = &e.primes()[0];
+        let toks = |v: &[i32]| Tensor::<Inner, 2, Int>::from_ints(TensorData::new(v.to_vec(), [1, v.len()]), &device);
+        let ids_of = |v: &[i32]| -> Vec<i64> {
+            layer.hash_ids(toks(v), toks(&[0, 0])).into_data().convert::<i64>().to_vec::<i64>().unwrap()
+        };
+        let seq = [8191, 17, 4000, 5, 9, 8000];
+        let a = ids_of(&seq);
+        // Exact i64 reference of the demo's hash.
+        let m = layer.multipliers();
+        let padded: Vec<i64> = [0, 0].iter().chain(&seq).map(|&t| t as i64).collect();
+        let mut expected = Vec::new();
+        for t in 0..6 {
+            let mut offset = 0;
+            for (j, &p) in primes.iter().enumerate() {
+                let order = 2 + j / 4;
+                let mix = (0..order).fold(0i64, |acc, k| acc ^ padded[t + 2 - k] * m[k] as i64);
+                expected.push(offset + mix % p as i64);
+                offset += p as i64;
+            }
+        }
+        assert_eq!(a, expected, "hash ids vs i64 reference");
+        let mut offset = 0i64;
+        for (j, &p) in primes.iter().enumerate() {
+            for t in 0..6 { assert!((offset..offset + p as i64).contains(&a[t * 8 + j]), "head {j}"); }
+            offset += p as i64;
+        }
+        // Change token 2: order-2 heads move at t = 2, 3; order-3 heads at t = 2, 3, 4.
+        let b = ids_of(&[8191, 17, 4001, 5, 9, 8000]);
+        for t in 0..6 {
+            for j in 0..8 {
+                let order = 2 + j / 4;
+                let touched = t >= 2 && t < 2 + order;
+                assert_eq!(a[t * 8 + j] != b[t * 8 + j], touched, "t {t} head {j}");
+            }
+        }
+    }
+
+    /// The table, key projection and conv get the LM gradient once the value
+    /// projection is non-zero, and a relu2 record from before Engram loads.
+    #[test]
+    fn engram_gradients_and_pre_engram_load() {
+        let device = Default::default();
+        let mut e = EngramConfig::parse("3x2x4@0,1").unwrap().unwrap();
+        e.table_rows = 37;
+        let config = tiny_config().with_max_seq_len(16).with_engram(Some(e));
+        let mut model: YumonDecBrain<Balanced> = config.init(&device);
+        for (i, layer) in model.engram.iter_mut().enumerate() { layer.randomize_value(3 + i as u64); }
+        let logits = model.forward(Tensor::from_ints([[1, 4, 5, 6, 7, 8]], &device));
+        let grads = logits.powf_scalar(2.0).mean().backward();
+        for layer in &model.engram {
+            assert!(layer.table_weight().grad(&grads).is_some(), "table");
+            assert!(layer.key_weight().grad(&grads).is_some(), "key projection (gate)");
+            assert!(layer.conv_weight().grad(&grads).is_some(), "conv");
+        }
+
+        let recorder = BinBytesRecorder::<FullPrecisionSettings>::default();
+        let config = tiny_config().with_max_seq_len(16).with_mlp_kind(MlpKind::Relu2);
+        let model: YumonDecBrain<Inner> = config.init(&device);
+        let old = Relu2DecBrain {
+            config: model.config.clone(), embedding: model.embedding.clone(), blocks: model.blocks.clone(),
+            norm: model.norm.clone(), dropout: model.dropout.clone(), token_head: model.token_head.clone(),
+            jl: Vec::new(), embed_in: None, head_down: None, ngram: Vec::new(), attn_gates: Vec::new(),
+            relu2_mlps: model.relu2_mlps.clone(),
+        };
+        let bytes = recorder.record(old.into_record(), ()).unwrap();
+        let record = load_dec_record(&recorder, bytes, &config, &device).unwrap();
+        let restored: YumonDecBrain<Inner> = config.init(&device).load_record(record);
+        let input = || Tensor::<Inner, 2, Int>::from_ints([[1, 4, 5]], &device);
+        assert_close(values(model.forward(input())), values(restored.forward(input())), 1e-6, "pre-engram relu2 load");
     }
 
     fn gate_configs() -> Vec<YumonDecBrainConfig> {

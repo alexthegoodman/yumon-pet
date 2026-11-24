@@ -315,6 +315,7 @@ pub fn save_role(model: &YumonDecBrain<Infer>, dir: &Path, tokenizer_json: &Path
         ngram: c.ngram.clone(),
         gated_attention: c.gated_attention,
         mlp_kind: c.mlp_kind,
+        engram: c.engram.clone(),
     };
     let tok = TokenizerKind::Bpe(BpeTokenizer::load(dir.to_str().context("path")?)?);
     model.save(dir.to_str().context("path")?, &tok, &md)?;

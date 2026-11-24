@@ -261,6 +261,19 @@ checkpoints still load.
 cargo run --release --bin train_code -- --config configs/yumon-dec-base-pretrain-jl-ffn64-ngram.json --ngram 128x8@0,3
 ```
 
+### Engram layers (experimental, decoder-only)
+
+An optional `engram` section ([design](docs/ENGRAM.md), `src/brain/engram.rs`, after
+deepseek-ai/Engram) hashes the surface 2..N-grams of the token ids into per-head tables before the
+blocks in `layers`; a scalar gate from the residual stream scales the projected lookup, which then
+goes through a short causal conv and is added (zero-initialised). Independent of `ngram`; both can
+be set. `--engram N[xH[xD]][@L1,L2]` or `--engram none` picks the arm. Run names gain `_engram...`;
+older checkpoints still load.
+
+```sh
+cargo run --release --bin train_code -- --config configs/yumon-dec-base-pretrain-jl-ffn64-ngram-gated-engram-local.json
+```
+
 ### Gated attention (experimental, decoder-only)
 
 `"gated_attention": "headwise" | "elementwise"` ([design](docs/GATED_ATTENTION.md), after Qiu

@@ -46,6 +46,11 @@ fn main() -> anyhow::Result<()> {
         /// each layer sits before), e.g. `64x4@0`. Keeps the config's loss_weight and seed.
         #[arg(long)]
         ngram: Option<String>,
+        /// Engram arm (docs/ENGRAM.md): `none` or `N[xH[xD]][@L1,L2]` (largest n-gram order,
+        /// hash heads per order, row width, blocks each layer sits before), e.g. `3x8x16@1`.
+        /// Keeps the config's table_rows, kernel and seed.
+        #[arg(long)]
+        engram: Option<String>,
         /// Gated attention arm (docs/GATED_ATTENTION.md): none | headwise | elementwise.
         #[arg(long)]
         gate: Option<String>,
@@ -103,6 +108,16 @@ fn main() -> anyhow::Result<()> {
             arm.seed = base.seed;
         }
         config.ngram = arm;
+        config.validate()?;
+    }
+    if let Some(spec) = &args.engram {
+        let mut arm = yumon_pet::brain::engram::EngramConfig::parse(spec)?;
+        if let (Some(arm), Some(base)) = (arm.as_mut(), config.engram.as_ref()) {
+            arm.table_rows = base.table_rows;
+            arm.kernel = base.kernel;
+            arm.seed = base.seed;
+        }
+        config.engram = arm;
         config.validate()?;
     }
     if let Some(spec) = &args.gate {

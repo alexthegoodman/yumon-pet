@@ -528,3 +528,15 @@ v2 not trained yet. Pseudo -> TS conversion (the harness) is not built.
 `pseudo_preview` bin (2026-11-23) previews a checkpoint on starting comments (no separator, stops when braces
 close, shape checks, report in `<checkpoint>/preview.md`); eval prompts for pseudo/code stages skip the chat
 separator (`decoder_model::RAW_CONTINUATION`); `YumonDecBrain::forward_cached` is pub.
+
+Engram (2026-11-24): see docs/ENGRAM.md. Decoder-only config section `engram` (`src/brain/engram.rs`,
+after deepseek-ai/Engram engram_demo_v1.py; `train_code --engram N[xH[xD]][@L..]`): per layer, orders
+2..=max_ngram of the surface token ids are hashed (XOR of odd multipliers, mod distinct primes per head)
+into one table, a scalar gate sigmoid(signed_sqrt(<norm(key), norm(x)>/sqrt(w))) scales a zero-init
+value projection, then value + silu(depthwise causal conv, dilation max_ngram). One stream (no
+hyper-connections), no tokenizer compression. Independent of `ngram`; both in one config works.
+`YumonDecBrain.engram` is the last record field (`Relu2DecBrain` = previous layout); KvCache carries
+ids + conv inputs. Burn 0.20 Int `remainder` on WGPU is wrong for large values, so the hash uses
+x - (x / p) * p. Config `yumon-dec-base-pretrain-jl-ffn64-ngram-gated-engram-local.json` (26.80M,
+21.19M Engram). Tests and a smoke run with resume passed; real runs are Alex's. Not in python-train.
+`swarm` `cargo check` currently fails inside burn-store 0.20.1 (pytorch lazy_data.rs), unrelated.
