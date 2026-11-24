@@ -1092,7 +1092,7 @@ impl<B: FlashAttention> YumonDecBrain<B> {
     }
 
     /// Logits [1, t, vocab] for `t` new tokens after those already in `cache`.
-    pub(crate) fn forward_cached(&self, tokens: Tensor<B, 2, Int>, cache: &mut KvCache<B>) -> Tensor<B, 3> {
+    pub fn forward_cached(&self, tokens: Tensor<B, 2, Int>, cache: &mut KvCache<B>) -> Tensor<B, 3> {
         let [_, t] = tokens.dims();
         assert!(t > 0 && cache.len() + t <= self.config.max_seq_len);
         let ropes = Ropes {
@@ -1297,6 +1297,11 @@ fn ids_tensor<B: Backend>(ids: &[usize], device: &B::Device) -> Tensor<B, 2, Int
     Tensor::from_ints(TensorData::new(ids.iter().map(|&t| t as i32).collect::<Vec<_>>(), [1, ids.len()]), device)
 }
 
+/// When set, generation continues the prompt as written: no chat separator is appended.
+/// Training sets it for plain-continuation eval stages (pseudo-code, raw code), whose
+/// samples never contain a separator.
+pub static RAW_CONTINUATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Sampling loop shared by both: `step(ids, done)` returns logits whose last row
 /// predicts the token after `ids`; the first `done` ids went to earlier steps.
 fn generate_with<B: Backend>(
@@ -1317,8 +1322,10 @@ fn generate_with<B: Backend>(
     } else {
         crate::brain::samples::language_separator_for(tokenizer)
     };
-    let sep_tokens = tokenizer.encode(sep_text);
-    dec_ids.extend(sep_tokens.iter().map(|&t| t as usize));
+    if !RAW_CONTINUATION.load(std::sync::atomic::Ordering::Relaxed) {
+        let sep_tokens = tokenizer.encode(sep_text);
+        dec_ids.extend(sep_tokens.iter().map(|&t| t as usize));
+    }
 
     let prompt_len = dec_ids.len();
     let mut rng = rand::thread_rng();

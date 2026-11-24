@@ -1423,6 +1423,35 @@ pub fn prepare_plain_text_samples(
     .collect()
 }
 
+/// One plain-text sample per (source, text), kept whole (no splitting, joining or word
+/// filter), with loss on every token like `prepare_plain_text_samples`. The source goes in
+/// `pair.0` (held-out validation splits by it). Texts over `max_seq_len - 2` tokens are
+/// dropped and counted.
+pub fn prepare_whole_text_samples(texts: Vec<(String, String)>, tokenizer: &TokenizerKind, max_seq_len: usize) -> Vec<Sample> {
+    let budget = max_seq_len.saturating_sub(2);
+    let total = texts.len();
+    let samples: Vec<Sample> = map_ordered(texts, |(source, text)| {
+        let ids = tokenizer.encode(&text);
+        (!ids.is_empty() && ids.len() <= budget).then(|| {
+            let mut input_ids = vec![BOS_TOKEN];
+            input_ids.resize(max_seq_len, PAD_TOKEN);
+            let mut target_labels: Vec<usize> = ids.into_iter().chain(std::iter::once(EOS_TOKEN)).collect();
+            target_labels.resize(max_seq_len, PAD_TOKEN);
+            Sample {
+                input_ids,
+                target_labels,
+                action: Action::Sit,
+                motion_dir: CardinalDir::None,
+                world: WorldContext::default(),
+                target_json: text.clone(),
+                pair: (source, text),
+            }
+        })
+    }).into_iter().flatten().collect();
+    println!("whole text samples: {} of {} kept ({} over {} tokens or empty)", samples.len(), total, total - samples.len(), budget);
+    samples
+}
+
 pub const LANGUAGE_SEPARATOR: &str = "\nYumon: ";
 pub const YUMON_TALK_LANGUAGE_SEPARATOR: &str = "\nyumon: ";
 

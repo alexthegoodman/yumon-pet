@@ -82,6 +82,10 @@ pub enum FileKind {
     SyntheticSft,
     /// Synthetic DPO preference dataset (`INPUT: ... CHOSEN: ... REJECTED: ...`).
     SyntheticDpo,
+    /// `.jsonl` with one `{"text", "repo", "file"}` per line (scripts/pseudo/prep.mjs).
+    /// Training: each record is one whole plain-text sample (records over the context are
+    /// dropped); `repo/file` is the sample's source, so validation holds out whole files.
+    PseudoCode,
     // extend with WikiXml, Txt, Pdf, … as needed
 }
 
@@ -554,6 +558,7 @@ impl DataLoader {
                 | FileKind::Chats
                 | FileKind::SyntheticSft
                 | FileKind::SyntheticDpo
+                | FileKind::PseudoCode
         );
         let mut sentences = if is_custom_loader {
             Vec::new()
@@ -577,6 +582,14 @@ impl DataLoader {
         // 2. Prepare training samples
         #[cfg(not(target_arch = "wasm32"))]
         let mut samples = match effective_kind {
+            FileKind::PseudoCode => {
+                let mut texts = load_jsonl_texts(&entry.path)?;
+                if let Some(n) = entry.limit {
+                    texts.shuffle(rng);
+                    texts.truncate(n);
+                }
+                crate::brain::samples::prepare_whole_text_samples(texts, tokenizer, max_seq_len)
+            }
             FileKind::SyntheticSft => {
                 let mut pairs = load_synthetic_sft_pairs(&entry.path)?;
 
@@ -824,7 +837,25 @@ fn load_sentences(path: &str, kind: &FileKind) -> anyhow::Result<Vec<String>> {
         FileKind::UltrachatCsv  => Ok(Vec::new()),
         FileKind::SyntheticSft  => Ok(Vec::new()),
         FileKind::SyntheticDpo  => Ok(Vec::new()),
+        FileKind::PseudoCode    => Ok(Vec::new()),
     }
+}
+
+/// (source, text) for every line of a `.jsonl` file: source is `repo/file`, or the
+/// line number when a record has neither.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_jsonl_texts(path: &str) -> anyhow::Result<Vec<(String, String)>> {
+    use anyhow::Context;
+    let data = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+    data.lines().filter(|l| !l.trim().is_empty()).enumerate().map(|(i, line)| {
+        let v: serde_json::Value = serde_json::from_str(line).with_context(|| format!("{path}:{}", i + 1))?;
+        let text = v["text"].as_str().map(str::to_owned).with_context(|| format!("{path}:{}: no \"text\" string", i + 1))?;
+        let source = match (v["repo"].as_str(), v["file"].as_str()) {
+            (None, None) => format!("line {}", i + 1),
+            (repo, file) => format!("{}/{}", repo.unwrap_or(""), file.unwrap_or("")),
+        };
+        Ok((source, text))
+    }).collect()
 }
 
 #[cfg(target_arch = "wasm32")]

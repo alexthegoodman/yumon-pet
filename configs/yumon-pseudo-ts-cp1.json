@@ -1,0 +1,45 @@
+{
+  "architecture": "decoder-only",
+  "source": "../rust-code",
+  "cache": "training-cache/pseudo-ts/samples.bin",
+  "tokenizer": "yumon_bpe",
+  "init_checkpoint": "checkpoints/runpod/yumon_cp1",
+  "max_seq_len": 256,
+  "exclude_dirs": [
+    ".git",
+    "target",
+    "node_modules"
+  ],
+  "seed": 4815162342,
+  "vocab_size": 8192,
+  "token_embed_dim": 512,
+  "embed_dim": 256,
+  "n_layers": 12,
+  "attn_heads": 8,
+  "ff_dim": 1024,
+  "batch_size": 4,
+  "epochs": 3,
+  "first_lr": 0.0001,
+  "last_lr": 0.00001,
+  "validation_fraction": 0.02,
+  "heatmap_every": 250,
+  "out_dir": "checkpoints/yumon-pseudo-ts-v2-cp1",
+  "tie_embeddings": true,
+  "eval_stage": "pseudo",
+  "jl": {
+    "site": "ffn",
+    "dim": 64,
+    "from_layer": 0,
+    "seed": 1
+  },
+  "ngram": {
+    "layers": [
+      0
+    ],
+    "num_clusters": 256,
+    "heads": 16,
+    "loss_weight": 0.25,
+    "seed": 1
+  },
+  "gated_attention": "elementwise"
+}

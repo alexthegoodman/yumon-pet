@@ -511,3 +511,20 @@ burn's `store` feature lacks PytorchStore) write a normal decoder checkpoint dir
 `yumon_portal --checkpoint`. cp1: logits within 2.6e-5 of PyTorch on WGPU, argmax all equal.
 `YUMON_PORTAL_CHECKPOINT=<dir> cargo test --release --features desktop --bin yumon_portal
 checkpoint_inference -- --nocapture` chats through the Portal responder.
+
+Pseudo-code fine-tune (2026-11-22): see docs/PSEUDO_CODE.md. `scripts/pseudo/` (Node, typescript
+5.9.3): `to_pseudo.mjs` turns TS/JS units into v2 pseudo-code: lowercase, untyped, natural-language
+keywords (`function f taking a {`, `variable x is`, `finish with`, `is at least`, `otherwise`,
+`my x`, `empty array`) and a closed idiom table (`length of xs`, `add a to xs`, `(e for each x in xs)`,
+`files in directory d`, ...). `prep.mjs` mixes groups (algorithms / utilities / app-self / app-glue,
+by repo and by share of references outside the unit) under 254 `yumon_bpe` tokens (hyperfield's
+tokenizer, same counts as Rust). `cache_samples --kind pseudo-code` (`FileKind::PseudoCode`,
+`prepare_whole_text_samples`) writes one plain-text sample per record with `repo/file` in `pair.0`,
+so full-cache validation holds out whole files. `training-cache/pseudo-ts/samples.bin`: 16,384 samples
+from D:/projects/ts-code (13 repos incl. leetcode/algorithm/utility clones). `configs/yumon-pseudo-ts-cp1.json`
+fine-tunes `checkpoints/runpod/yumon_cp1` at batch 4, LR 1e-4 -> 1e-5, out_dir `yumon-pseudo-ts-v2-cp1`,
+`eval_stage: "pseudo"`. The v1 (code-like) run reached val top-3 71% but its output was not usable;
+v2 not trained yet. Pseudo -> TS conversion (the harness) is not built.
+`pseudo_preview` bin (2026-11-23) previews a checkpoint on starting comments (no separator, stops when braces
+close, shape checks, report in `<checkpoint>/preview.md`); eval prompts for pseudo/code stages skip the chat
+separator (`decoder_model::RAW_CONTINUATION`); `YumonDecBrain::forward_cached` is pub.

@@ -291,6 +291,22 @@ pub fn code_eval_prompts() -> Vec<String> {
     ]
 }
 
+/// Pseudo-code continuations (docs/PSEUDO_CODE.md, scripts/pseudo): a doc comment and a
+/// function or method head; none of these functions are in the training data.
+pub fn pseudo_eval_prompts() -> Vec<String> {
+    vec![
+        "note: returns the number of whole days between two dates.\nfunction days_between taking a, b {".to_string(),
+        "note: fetch a user by id, retrying up to three times before giving up.\nasync function fetch_user taking id, retries defaulting to 3 {".to_string(),
+        "note: parse a comma separated list of numbers, skipping empty entries.\nfunction parse_numbers taking text {".to_string(),
+        "note: group items into an object keyed by the value of key.\nfunction group_by taking items, key {".to_string(),
+        "note: count how many times each word appears in text.\nfunction count_words taking text {".to_string(),
+        "class lru_cache {\nconstructor taking max_size {".to_string(),
+        "class event_emitter {\nnote: call every listener registered for name.\nfunction emit taking name, rest args {".to_string(),
+        "note: wait ms milliseconds before calling callback, restarting the timer on every call.\nfunction debounce taking callback, ms {".to_string(),
+        "function clamp taking value, min, max {".to_string(),
+    ]
+}
+
 pub fn kilo_eval_prompts() -> Vec<String> {
     vec![
         "# [ derive ( Debug , Clone , Default ) ] pub struct T0 {".to_string(),
@@ -460,6 +476,7 @@ pub fn resolve_eval_prompts(config: &crate::brain::code_corpus::CodeConfig) -> V
             "base" | "pretrain" => eval_prompts(),
             "code" | "raw_code" | "raw-code" => code_eval_prompts(),
             "kilo" => kilo_eval_prompts(),
+            "pseudo" | "pseudo-code" | "pseudo_code" => pseudo_eval_prompts(),
             other => {
                 eprintln!("[warn] Unknown eval stage '{other}'; falling back to auto-detection");
                 auto_detect_eval_prompts(config)
@@ -490,6 +507,10 @@ pub fn auto_detect_eval_prompts(config: &crate::brain::code_corpus::CodeConfig) 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool) -> Result<()> {
     let prompts = resolve_eval_prompts(config);
+    // Pseudo-code and raw-code samples are plain continuations: eval prompts get no chat separator.
+    let raw = config.eval_stage.as_deref().is_some_and(|s| matches!(s.to_lowercase().as_str(),
+        "pseudo" | "pseudo-code" | "pseudo_code" | "code" | "raw_code" | "raw-code"));
+    crate::brain::decoder_model::RAW_CONTINUATION.store(raw, std::sync::atomic::Ordering::Relaxed);
     println!("Evaluation prompts: {} prompts loaded (stage: {})",
         prompts.len(),
         config.eval_stage.as_deref().unwrap_or("auto"));

@@ -1,0 +1,9 @@
+{
+  "name": "yumon-pseudo",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript <-> Yumon pseudo-code converters and cache prep",
+  "dependencies": {
+    "typescript": "5.9.3"
+  }
+}

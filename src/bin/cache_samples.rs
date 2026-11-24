@@ -76,6 +76,10 @@ struct Args {
     /// Overwrite existing output cache.
     #[arg(long, short = 'f')]
     force: bool,
+    /// Input format for `--files`: "auto" (by objective) or "pseudo-code" (`.jsonl` of
+    /// `{"text"}` records, one whole plain-text sample each; scripts/pseudo/prep.mjs).
+    #[arg(long, default_value = "auto")]
+    kind: String,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -157,11 +161,16 @@ fn main() -> Result<()> {
         "code" | "raw_code" | "raw-code" => sample_cache::CacheObjective::RawCode,
         other => anyhow::bail!("unknown objective '{other}'; choose prompt_reply, pretrain, sft, dpo"),
     };
-    let file_kind = match objective {
+    let file_kind = match args.kind.to_lowercase().as_str() {
+        "auto" => None,
+        "pseudo-code" | "pseudo_code" | "pseudo" => Some(yumon_pet::brain::loader::FileKind::PseudoCode),
+        other => anyhow::bail!("unknown --kind '{other}'; choose auto or pseudo-code"),
+    };
+    let file_kind = if let Some(kind) = file_kind { kind } else { match objective {
         sample_cache::CacheObjective::SftInstruction => yumon_pet::brain::loader::FileKind::SyntheticSft,
         sample_cache::CacheObjective::DpoPreference => yumon_pet::brain::loader::FileKind::SyntheticDpo,
         _ => yumon_pet::brain::loader::FileKind::Chats,
-    };
+    } };
     let tokenizer = TokenizerKind::Bpe(BpeTokenizer::load(&args.tokenizer)?);
     let keyword_index = build_keyword_index(&build_label_keywords());
     let mut loader = if let Some(files) = &args.files {

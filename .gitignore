@@ -27,3 +27,4 @@ starters/*
 /swarm/target
 
 testing
+/scripts/pseudo/node_modules
