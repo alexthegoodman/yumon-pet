@@ -986,7 +986,7 @@ const MAX_VAL_SAMPLES: usize = 2048;
 /// sequence and padded. Targets are next tokens over the separator and reply
 /// only (PAD elsewhere). Plain-text samples are [BOS][text][EOS] with every
 /// token trained. Returns token ids, targets and the supervised count.
-pub(crate) fn build_moe_batch(
+pub fn build_moe_batch(
     samples:     &[crate::brain::samples::Sample],
     batch_idx:   &[usize],
     sep_tokens:  &[usize],

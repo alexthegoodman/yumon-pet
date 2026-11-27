@@ -940,6 +940,8 @@ impl<B: FlashAttention> YumonDecBrain<B> {
     }
 
     /// Token embeddings at model width (through `embed_in` when factorized).
+    /// The Engram layers, in `config.engram.layers` order.
+    pub fn engram_layers(&self) -> &[EngramLayer<B>] { &self.engram }
     fn embed(&self, tokens: Tensor<B, 2, Int>) -> Tensor<B, 3> {
         let x = self.embedding.forward(tokens);
         match &self.embed_in {

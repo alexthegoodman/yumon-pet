@@ -212,6 +212,11 @@ impl<B: Backend> EngramLayer<B> {
     #[cfg(test)]
     pub(crate) fn multipliers(&self) -> Vec<i32> { self.hash.multipliers.clone() }
 
+    /// Hash multipliers (one per shift, 0 = current token) and the table size of each head,
+    /// order-major. The multipliers come from StdRng and are not in the record, so exporters
+    /// (export_dec_safetensors) read them here.
+    pub fn hash_constants(&self) -> (&[i32], &[i32]) { (&self.hash.multipliers, &self.hash.primes) }
+
     fn dilation(&self) -> usize { self.hash.max_ngram }
     fn history(&self) -> usize { (self.kernel - 1) * self.dilation() }
 
