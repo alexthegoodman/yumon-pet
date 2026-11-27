@@ -1,0 +1,59 @@
+{
+  "architecture": "decoder-only",
+  "source": "../rust-code",
+  "cache": "training-cache/gherkin/samples.bin",
+  "tokenizer": "yumon_bpe",
+  "init_checkpoint": "checkpoints/runpod/loop1",
+  "max_seq_len": 256,
+  "exclude_dirs": [
+    ".git",
+    "target",
+    "node_modules"
+  ],
+  "seed": 4815162342,
+  "vocab_size": 8192,
+  "token_embed_dim": 512,
+  "embed_dim": 256,
+  "n_layers": 12,
+  "attn_heads": 8,
+  "ff_dim": 1024,
+  "batch_size": 4,
+  "epochs": 4,
+  "first_lr": 0.0001,
+  "last_lr": 0.00001,
+  "validation_fraction": 0.03,
+  "heatmap_every": 250,
+  "out_dir": "checkpoints/yumon-gherkin-loop1",
+  "tie_embeddings": true,
+  "eval_stage": "gherkin",
+  "ngram": {
+    "layers": [
+      0
+    ],
+    "num_clusters": 64,
+    "heads": 8,
+    "loss_weight": 0.25,
+    "seed": 1
+  },
+  "gated_attention": "elementwise",
+  "mlp_kind": "swiglu",
+  "engram": {
+    "layers": [
+      1
+    ],
+    "max_ngram": 3,
+    "heads": 4,
+    "head_dim": 16,
+    "table_rows": 16384,
+    "kernel": 4,
+    "seed": 0
+  },
+  "loop": {
+    "core": [
+      2,
+      8
+    ],
+    "passes": 2,
+    "inject": "add_norm"
+  }
+}

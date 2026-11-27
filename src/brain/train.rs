@@ -311,6 +311,19 @@ pub fn pseudo_eval_prompts() -> Vec<String> {
     ]
 }
 
+/// Gherkin continuations (scripts/gherkin/prep.mjs): a feature header, or a header plus an
+/// open scenario; none of these features are in data/GivenWhenThen.json.
+pub fn gherkin_eval_prompts() -> Vec<String> {
+    vec![
+        "Feature: Grocery list sharing\n  As a household member\n  I want to share my grocery list\n  So that anyone can pick up what we need\n\n  Scenario:".to_string(),
+        "Feature: Password reset\n\n  Scenario: User requests a reset link with an unknown email\n    Given".to_string(),
+        "Feature: Library loans\n\n  Background:\n    Given the library has the following books:\n      | title | copies |".to_string(),
+        "Feature: Temperature converter\n\n  Scenario Outline: Convert celsius to fahrenheit\n    Given I enter <celsius> degrees celsius\n    When".to_string(),
+        "Feature: Bank account withdrawals\n  As an account holder\n  I want to withdraw cash\n  So that I can pay for things".to_string(),
+        "@api\nFeature: Todo items API\n\n  Scenario: Create a todo item\n    Given".to_string(),
+    ]
+}
+
 pub fn kilo_eval_prompts() -> Vec<String> {
     vec![
         "# [ derive ( Debug , Clone , Default ) ] pub struct T0 {".to_string(),
@@ -481,6 +494,7 @@ pub fn resolve_eval_prompts(config: &crate::brain::code_corpus::CodeConfig) -> V
             "code" | "raw_code" | "raw-code" => code_eval_prompts(),
             "kilo" => kilo_eval_prompts(),
             "pseudo" | "pseudo-code" | "pseudo_code" => pseudo_eval_prompts(),
+            "gherkin" => gherkin_eval_prompts(),
             other => {
                 eprintln!("[warn] Unknown eval stage '{other}'; falling back to auto-detection");
                 auto_detect_eval_prompts(config)
@@ -511,9 +525,9 @@ pub fn auto_detect_eval_prompts(config: &crate::brain::code_corpus::CodeConfig) 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool) -> Result<()> {
     let prompts = resolve_eval_prompts(config);
-    // Pseudo-code and raw-code samples are plain continuations: eval prompts get no chat separator.
+    // Pseudo-code, Gherkin and raw-code samples are plain continuations: eval prompts get no chat separator.
     let raw = config.eval_stage.as_deref().is_some_and(|s| matches!(s.to_lowercase().as_str(),
-        "pseudo" | "pseudo-code" | "pseudo_code" | "code" | "raw_code" | "raw-code"));
+        "pseudo" | "pseudo-code" | "pseudo_code" | "gherkin" | "code" | "raw_code" | "raw-code"));
     crate::brain::decoder_model::RAW_CONTINUATION.store(raw, std::sync::atomic::Ordering::Relaxed);
     println!("Evaluation prompts: {} prompts loaded (stage: {})",
         prompts.len(),

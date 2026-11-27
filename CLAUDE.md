@@ -549,3 +549,10 @@ weights and no record change; metadata key `loop`. N-Grammer/Engram/residual JL 
 refuses looped models. Config `yumon-dec-base-pretrain-jl-ffn64-ngram-gated-engram-loop-local.json` (core 2-5 x2,
 N-Grammer @0, Engram 4 heads x 16,384 rows @1, 6.63M). UHD 770: 64-66 s per 50 batches unlooped vs 72-82 looped.
 Tests and smoke runs passed; real runs are Alex's.
+
+Gherkin fine-tune (2026-11-27): see docs/GHERKIN.md. `scripts/gherkin/prep.mjs` turns the feature files in
+`data/GivenWhenThen.json` (no step definitions or code) into `training-cache/gherkin/units.jsonl`: whole
+features under 254 tokens, longer ones split at scenario boundaries with the header repeated; 2,347 samples
+from 1,661 files. Cached with `cache_samples --kind pseudo-code`. `eval_stage: "gherkin"` (`gherkin_eval_prompts`,
+raw continuation). `configs/yumon-gherkin-loop1.json` fine-tunes `checkpoints/runpod/loop1` at batch 4. Smoke run
+passed; the real run is Alex's.
