@@ -556,3 +556,8 @@ features under 254 tokens, longer ones split at scenario boundaries with the hea
 from 1,661 files. Cached with `cache_samples --kind pseudo-code`. `eval_stage: "gherkin"` (`gherkin_eval_prompts`,
 raw continuation). `configs/yumon-gherkin-loop1.json` fine-tunes `checkpoints/runpod/loop1` at batch 4. Smoke run
 passed; the real run is Alex's.
+Procedural Gherkin (2026-11-27): `scripts/gherkin/generate.mjs` builds plain features (no tables/tags/outlines)
+from 260 line templates, 17 domains and UI/API recipes (forms, lists, toolbars, editor, permissions, navigation,
+settings, sign in/up, reset, CRUD API); 12,000 features, 2.44M tokens in `training-cache/gherkin-proc`.
+`configs/yumon-gherkin-proc-loop1.json` (loop1, batch 4, 2 epochs, `eval_stage: "gherkin-proc"`, held-out domains
+recipe/vehicle/playlist/course). Smoke run passed; the real run is Alex's.
