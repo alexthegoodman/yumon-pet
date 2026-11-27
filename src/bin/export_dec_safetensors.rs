@@ -8,7 +8,9 @@
 //!   config.json        {"model": ...} for model.ts: the decoder config, plus each Engram
 //!                      layer's hash multipliers and primes (StdRng draws, not in the record)
 //!   tokenizer.json     copied
-//!   reference.json     Burn logits of a few prompts and their cached greedy replies (WGPU)
+//!   reference.json     Burn logits of a few prompts and their cached greedy replies (WGPU);
+//!                      for a raw-continuation eval_stage (gherkin, pseudo, code) also
+//!                      `rawCases`: greedy continuations of the run's eval prompts (BOS + text)
 //!   eval.json          the run's held-out samples (the same file-level split train_code
 //!                      used) and the f32 loss on each, for hyperfield's compare page
 //! Reads code-config.json next to model.bin for the cache and split; without it there is
@@ -24,7 +26,7 @@ use yumon_pet::brain::{
     sample_cache,
     samples::{TrainingStage, human_prefix_for, language_separator_for},
     tokenizer::{BOS_TOKEN, EOS_TOKEN, PAD_TOKEN},
-    train::build_moe_batch,
+    train::{build_moe_batch, resolve_eval_prompts},
 };
 
 type B = burn_cubecl::CubeBackend<cubecl::wgpu::WgpuRuntime, f32, i32, u32>;
@@ -164,12 +166,10 @@ fn main() -> Result<()> {
     let prompt_ids = |p: &str| -> Vec<i32> {
         std::iter::once(BOS_TOKEN).chain(tokenizer.encode(&format!("{human}{p}"))).chain(sep.iter().copied()).map(|t| t as i32).collect()
     };
-    let mut cases = Vec::new();
-    for (i, prompt) in PROMPTS.iter().enumerate() {
-        let ids = prompt_ids(prompt);
+    let greedy_of = |ids: &[i32]| -> Vec<i32> {
         let mut greedy = Vec::new();
         let mut cache = model.new_kv_cache(&device);
-        let mut feed = ids.clone();
+        let mut feed = ids.to_vec();
         while greedy.len() < GREEDY_TOKENS && cache.len() + feed.len() <= config.max_seq_len {
             let t = feed.len();
             let tokens = Tensor::<B, 2, Int>::from_ints(TensorData::new(feed.clone(), [1, t]), &device);
@@ -179,6 +179,12 @@ fn main() -> Result<()> {
             greedy.push(next);
             feed = vec![next];
         }
+        greedy
+    };
+    let mut cases = Vec::new();
+    for (i, prompt) in PROMPTS.iter().enumerate() {
+        let ids = prompt_ids(prompt);
+        let greedy = greedy_of(&ids);
         let reply_text = tokenizer.decode(&greedy.iter().map(|&t| t as usize).collect::<Vec<_>>());
         println!("greedy {prompt:?} -> {reply_text:?}");
         let mut case = json!({"prompt": prompt, "promptIds": ids, "greedy": greedy, "greedyText": reply_text});
@@ -192,17 +198,36 @@ fn main() -> Result<()> {
         }
         cases.push(case);
     }
-    std::fs::write(out_dir.join("reference.json"), serde_json::to_string(&json!({"backend": "burn wgpu f32", "cases": cases}))?)?;
+    let code_path = src_dir.join("code-config.json");
+    let code: Option<CodeConfig> = if code_path.exists() {
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&code_path)?)?;
+        Some(serde_json::from_value(saved["config"].clone())?)
+    } else { None };
+    // Raw-continuation runs (Gherkin, pseudo-code): the run's own eval prompts as BOS + text,
+    // no human prefix or separator, the way train_code previews them.
+    let raw_stage = code.as_ref().and_then(|c| c.eval_stage.as_deref()).map(str::to_lowercase)
+        .filter(|s| matches!(s.as_str(), "pseudo" | "pseudo-code" | "pseudo_code" | "gherkin" | "gherkin-proc" | "gherkin_proc" | "code" | "raw_code" | "raw-code"));
+    let mut reference = json!({"backend": "burn wgpu f32", "cases": cases});
+    if let (Some(stage), Some(code)) = (&raw_stage, &code) {
+        let mut raw_cases = Vec::new();
+        for prompt in resolve_eval_prompts(code) {
+            let ids: Vec<i32> = std::iter::once(BOS_TOKEN).chain(tokenizer.encode(&prompt)).map(|t| t as i32).collect();
+            let greedy = greedy_of(&ids);
+            let text = tokenizer.decode(&greedy.iter().map(|&t| t as usize).collect::<Vec<_>>());
+            println!("raw greedy {prompt:?} -> {text:?}");
+            raw_cases.push(json!({"prompt": prompt, "promptIds": ids, "greedy": greedy, "greedyText": text}));
+        }
+        reference["rawStage"] = json!(stage);
+        reference["rawCases"] = json!(raw_cases);
+    }
+    std::fs::write(out_dir.join("reference.json"), serde_json::to_string(&reference)?)?;
     println!("wrote reference.json");
 
     // Held-out samples: the split train_code made (full-cache mode).
-    let code_path = src_dir.join("code-config.json");
-    if !code_path.exists() {
+    let Some(code) = code else {
         println!("no code-config.json: skipping eval.json");
         return Ok(());
-    }
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&code_path)?)?;
-    let code: CodeConfig = serde_json::from_value(saved["config"].clone())?;
+    };
     let cache_path = Path::new(&code.cache);
     let metadata = sample_cache::read_metadata(cache_path)?;
     anyhow::ensure!(metadata.seed == code.seed, "cache seed differs from the run's config");
