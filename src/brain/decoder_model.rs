@@ -928,7 +928,7 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let mut trace = Vec::with_capacity(self.blocks.len());
         for (layer, block) in self.blocks.iter().enumerate() {
             x = self.residual_jl(layer, x);
-            x = self.ngram_train(layer, x, &mut None);
+            x = self.ngram_train(layer, x, None, &mut None);
             x = self.engram_train(layer, x, &tokens);
             let (next, mlp_in, mlp_out) = block.forward_probe(x, ropes.at(layer), self.block_maps(layer),
                 mlps.get(layer).and_then(Option::as_ref));
@@ -1008,7 +1008,7 @@ impl<B: FlashAttention> YumonDecBrain<B> {
             let layer = step.layer;
             if step.pass == 0 {
                 x = self.residual_jl(layer, x);
-                x = self.ngram_train(layer, x, &mut None);
+                x = self.ngram_train(layer, x, None, &mut None);
                 x = self.engram_train(layer, x, &x_tokens);
             }
             x = self.loop_entry(step, x, &mut prelude);
@@ -1115,11 +1115,11 @@ impl<B: FlashAttention> YumonDecBrain<B> {
     }
 
     /// The N-Grammer layer before block `layer`, over a whole sequence; adds its
-    /// centroid loss to `aux`.
-    fn ngram_train(&self, layer: usize, x: Tensor<B, 3>, aux: &mut Option<Tensor<B, 1>>) -> Tensor<B, 3> {
+    /// centroid loss to `aux`. `mask` is `[batch, seq]` (1.0 = real token, 0.0 = PAD).
+    fn ngram_train(&self, layer: usize, x: Tensor<B, 3>, mask: Option<Tensor<B, 2>>, aux: &mut Option<Tensor<B, 1>>) -> Tensor<B, 3> {
         let Some(i) = self.config.ngram_index(layer) else { return x };
         let weight = self.config.active_ngram().map_or(0.0, |n| n.loss_weight);
-        let out = self.ngram[i].forward(x, None, weight);
+        let out = self.ngram[i].forward(x, None, mask, weight);
         *aux = Some(match aux.take() { Some(a) => a + out.loss, None => out.loss });
         out.x
     }
@@ -1128,7 +1128,7 @@ impl<B: FlashAttention> YumonDecBrain<B> {
     fn ngram_cached(&self, layer: usize, x: Tensor<B, 3>, cache: &mut KvCache<B>) -> Tensor<B, 3> {
         let Some(i) = self.config.ngram_index(layer) else { return x };
         let slot = cache.ngram_slot(i);
-        let out = self.ngram[i].forward(x, slot.take(), 0.0);
+        let out = self.ngram[i].forward(x, slot.take(), None, 0.0);
         *slot = Some(out.last);
         out.x
     }
@@ -1206,13 +1206,15 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         assert!(seq > 0 && seq <= self.config.max_seq_len);
         let ropes = self.ropes(seq, &tokens.device());
         let mut x = self.dropout.forward(self.embed(tokens.clone()));
+        let ngram_mask = self.config.active_ngram()
+            .map(|_| tokens.clone().not_equal_elem(PAD_TOKEN as i32).float());
         let mut aux = None;
         let mut prelude = None;
         for step in self.config.loop_steps() {
             let layer = step.layer;
             if step.pass == 0 {
                 x = self.residual_jl(layer, x);
-                x = self.ngram_train(layer, x, &mut aux);
+                x = self.ngram_train(layer, x, ngram_mask.clone(), &mut aux);
                 x = self.engram_train(layer, x, &tokens);
             }
             x = self.loop_entry(step, x, &mut prelude);
@@ -2087,6 +2089,33 @@ mod tests {
         let record = load_dec_record(&recorder, bytes, &config, &device).unwrap();
         let restored: YumonDecBrain<Inner> = config.init(&device).load_record(record);
         assert_close(values(model.forward(input())), values(restored.forward(input())), 1e-6, "pre-ngram load");
+    }
+
+    /// Padding tokens are excluded from the N-Grammer centroid loss and its denominator,
+    /// so heavily padded batches neither pull centroids toward PAD nor dilute gradients.
+    #[test]
+    fn ngram_centroid_loss_ignores_padding() {
+        let device = Default::default();
+        let config = tiny_config().with_max_seq_len(32).with_dropout_rate(0.0)
+            .with_ngram(NgramConfig::parse("8x2@0").unwrap());
+        let model: YumonDecBrain<Balanced> = config.init(&device);
+        let real = Tensor::<Balanced, 2, Int>::from_ints([[1, 4, 5, 6]], &device);
+        let pad = PAD_TOKEN as i32;
+        let mut padded_ids = vec![1, 4, 5, 6];
+        padded_ids.resize(20, pad);
+        let padded = Tensor::<Balanced, 2, Int>::from_ints(TensorData::new(padded_ids, [1, 20]), &device);
+
+        let (_, aux_real) = model.forward_aux(real);
+        let (_, aux_padded) = model.forward_aux(padded);
+        assert_close(values(aux_padded.clone()), values(aux_real.clone()), 1e-6, "padded centroid loss");
+
+        let g_real = model.ngram[0].centroids().grad(&aux_real.backward()).unwrap();
+        let g_padded = model.ngram[0].centroids().grad(&aux_padded.backward()).unwrap();
+        assert_close(values(g_padded), values(g_real), 1e-6, "padded centroid grad");
+
+        let all_pad = Tensor::<Balanced, 2, Int>::full([1, 8], pad, &device);
+        let (_, aux_empty) = model.forward_aux(all_pad);
+        assert_close(values(aux_empty), vec![0.0], 1e-6, "all-pad centroid loss");
     }
 
     fn engram_configs() -> Vec<YumonDecBrainConfig> {

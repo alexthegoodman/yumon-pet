@@ -147,8 +147,10 @@ impl<B: Backend> NgramLayer<B> {
     }
 
     /// `prev`: ids before this chunk ([batch, heads]); None at the start of a sequence.
+    /// `mask`: optional non-pad token mask ([batch, seq], 1.0 = real token, 0.0 = PAD);
+    /// when provided, PAD positions are excluded from the centroid loss and its denominator.
     /// `loss_weight` scales the returned centroid loss.
-    pub fn forward(&self, x: Tensor<B, 3>, prev: Option<Tensor<B, 2, Int>>, loss_weight: f64) -> NgramOut<B> {
+    pub fn forward(&self, x: Tensor<B, 3>, prev: Option<Tensor<B, 2, Int>>, mask: Option<Tensor<B, 2>>, loss_weight: f64) -> NgramOut<B> {
         let [batch, seq, width] = x.dims();
         let (heads, k) = (self.heads, self.clusters);
         let dh = width / heads;
@@ -172,7 +174,16 @@ impl<B: Backend> NgramLayer<B> {
             .reshape([heads, 1]);
         let flat = (ids.clone() + head_base).reshape([heads * rows]);
         let q = c.reshape([heads * k, dh]).select(0, flat).reshape([heads, rows, dh]);
-        let loss = (q - h).powf_scalar(2.0).mean().reshape([1]) * loss_weight;
+        let sq_err = (q - h).powf_scalar(2.0);
+        let loss = match mask {
+            Some(m) => {
+                let m = m.reshape([1, rows, 1]);
+                let sum = (sq_err.mean_dim(2) * m.clone()).sum();
+                let count = (m.sum() * (heads as f64)).clamp_min(1.0);
+                (sum / count).reshape([1]) * loss_weight
+            }
+            None => sq_err.mean().reshape([1]) * loss_weight,
+        };
 
         // [batch, seq, heads] ids, previous ids shifted in (BOS state = k).
         let ids = ids.swap_dims(0, 1).reshape([batch, seq, heads]);
