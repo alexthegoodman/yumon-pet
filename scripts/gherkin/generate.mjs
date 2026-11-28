@@ -1,15 +1,21 @@
 // Procedural Gherkin: features built from a closed set of step templates (STEPS), a few
 // domains (DOMAINS) and scenario recipes (UI forms, lists, toolbars, permissions, sign in,
-// and CRUD API endpoints). No tables, outlines, tags or doc strings: Feature, user story,
-// optional Background, Scenarios, Given/When/Then/And. Writes the same units.jsonl format as
-// prep.mjs for `cache_samples --kind pseudo-code`.
+// and CRUD API endpoints here; creative apps in creative.mjs; games in games.mjs). No tables,
+// outlines, tags or doc strings: Feature, user story, optional Background, Scenarios,
+// Given/When/Then/And. Writes the same units.jsonl format as prep.mjs for
+// `cache_samples --kind pseudo-code`.
 //
-//   node scripts/gherkin/generate.mjs --out training-cache/gherkin-proc --count 12000
+//   node scripts/gherkin/generate.mjs --out training-cache/gherkin-proc-1024 --count 12000
 //
+// Each feature gets a target length drawn uniformly from [--min-tokens, --context - 2] and
+// takes scenarios (its kind's recipes, then the kind's `more` pool) until it reaches it.
 // Outputs: units.jsonl ({repo, file, kind, domain, tokens, text}), preview.md, stats.json
 // (template usage included; every template should be used).
 import fs from "node:fs";
 import path from "node:path";
+import { seed, int, pick, chance, shuffle, two, cap, an, sc } from "./lib.mjs";
+import * as creative from "./creative.mjs";
+import * as games from "./games.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => {
   if (a.startsWith("--")) acc.push([a.slice(2), all[i + 1]]);
@@ -17,27 +23,14 @@ const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) =>
 }, []));
 const OUT = args.out ?? "training-cache/gherkin-proc";
 const COUNT = Number(args.count ?? 12000);
-const CONTEXT = Number(args.context ?? 256);
+const CONTEXT = Number(args.context ?? 1024);
+const MIN_TOKENS = Number(args["min-tokens"] ?? 256);
+const MAX_SCENARIOS = Number(args["max-scenarios"] ?? 24);
 const SEED = Number(args.seed ?? 4815162342 % 2 ** 32);
 const TOKENIZER = args.tokenizer ?? "yumon_bpe/tokenizer.json";
 const HYPERFIELD = args.hyperfield ?? "../hyperfield/dist/index.js";
 
-function mulberry32(a) {
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-const rand = mulberry32(SEED);
-const int = (lo, hi) => lo + Math.floor(rand() * (hi - lo + 1));
-const pick = (xs) => xs[Math.floor(rand() * xs.length)];
-const chance = (p) => rand() < p;
-const shuffle = (xs) => { xs = [...xs]; for (let i = xs.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [xs[i], xs[j]] = [xs[j], xs[i]]; } return xs; };
-const two = (xs) => { const [a, b] = shuffle(xs); return [a, b ?? a]; };
-const cap = (s) => s[0].toUpperCase() + s.slice(1);
-const an = (w) => (/^[aeiou]/i.test(w) ? "an " : "a ") + w;
+seed(SEED);
 
 // ---------------------------------------------------------------------------------------
 // Step templates. Keys are stable names; text is the line without its keyword. `{slot}`s are
@@ -310,12 +303,21 @@ const STEPS = {
   "t_.body_first": "the first item in the response body should have \"{key}\" set to \"{value}\"",
   "t_.header_retry": "the response header \"Retry-After\" should be present",
 };
+for (const mod of [creative, games]) for (const [k, v] of Object.entries(mod.STEPS)) {
+  if (k in STEPS) throw new Error(`duplicate step template ${k}`);
+  STEPS[k] = v;
+}
 const usage = Object.fromEntries(Object.keys(STEPS).map((k) => [k, 0]));
 let partKeys = []; // template keys of the part being rendered; counted only if the part is kept
-function line(key, slots) {
-  const tpl = STEPS[key];
+// When {n} is 1 the noun after it is singular ("there is 1 task", "undo 1 time").
+const SINGULAR = [["there are {n} {many}", "there is {n} {one}"], ["{n} {many}", "{n} {one}"], ["{n} {items}", "{n} {item}"],
+  ["{n} steps", "{n} step"], ["{n} times", "{n} time"], ["{n} changes", "{n} change"], ["{n} stars", "{n} star"],
+  ["{n} players", "{n} player"], ["{n} requests", "{n} request"], ["{n} seconds", "{n} second"], ["{n} minutes", "{n} minute"]];
+function line(key, slots, count = true) {
+  let tpl = STEPS[key];
   if (tpl === undefined) throw new Error(`no step template ${key}`);
-  partKeys.push(key);
+  if (String(slots.n) === "1") for (const [many, one] of SINGULAR) tpl = tpl.replace(many, one);
+  if (count) partKeys.push(key);
   return tpl.replace(/\{(\w+)\}/g, (_, s) => {
     if (slots[s] === undefined) throw new Error(`${key}: slot {${s}} unset`);
     return String(slots[s]);
@@ -458,7 +460,6 @@ const id = () => int(1, 999);
 // either as a Background or at the top of every scenario.
 // `when2`/`then2` add a second When/Then phase; `pre` (set by a few recipes) checks the
 // starting state between Given and When.
-const sc = (title, given, when, then, when2, then2) => ({ title, given, when, then, when2, then2 });
 // Givens that put the user on a page: the scenario then skips "I am on the {page} page".
 const PAGE_STEPS = new Set(["g.on_new", "g.editing", "g.on_page", "g.on_settings", "g.on_signup", "g.on_signin"]);
 const needsPage = (x) => !x.ownPage && !x.given.some(([k]) => PAGE_STEPS.has(k));
@@ -933,7 +934,17 @@ const KINDS = {
   api: { w: 4, head: "h.api", recipes: Object.keys(API), api: true, story: ["h.as_api", "h.want_api", "h.so_api"] },
   auth: { w: 1, head: "h.auth", recipes: Object.keys(AUTH), auth: true, story: ["h.as_user", "h.want_auth", "h.so_auth"] },
 };
+// `more`: recipes a feature may draw on after its own pool, to reach long target lengths.
+// Permission recipes log in with their own role, so they stay out of the UI pools.
+const UI_MORE = [...Object.keys(UI), ...Object.keys(TOOLBAR)];
+for (const k of ["form", "list", "manage", "toolbar", "editor"]) KINDS[k].more = UI_MORE;
+KINDS.nav.more = KINDS.settings.more = [...Object.keys(NAV), ...Object.keys(SETTINGS)];
+KINDS.auth.more = KINDS.signup.more = KINDS.reset.more = [...Object.keys(AUTH), ...Object.keys(SIGNUP), ...Object.keys(RESET)];
 const RECIPES = { ...UI, ...TOOLBAR, ...PERM, ...AUTH, ...API, ...NAV, ...SETTINGS, ...SIGNUP, ...RESET };
+for (const mod of [creative, games]) {
+  for (const [k, v] of Object.entries(mod.RECIPES)) { if (k in RECIPES) throw new Error(`duplicate recipe ${k}`); RECIPES[k] = v; }
+  for (const [k, v] of Object.entries(mod.KINDS)) KINDS[k] = { ...v, domains: mod.DOMAINS, base: mod.base };
+}
 const kindNames = Object.entries(KINDS).flatMap(([k, v]) => Array(v.w).fill(k));
 
 function contextSteps(kind, d, s, recipe) {
@@ -955,48 +966,69 @@ function renderSteps(indent, steps) {
   return out;
 }
 
-function feature() {
+const stepText = ([k, slots]) => line(k, slots, false);
+const estimate = (lines) => count(render(lines)) + 2; // + the blank line between parts
+
+function feature(target) {
   const kname = pick(kindNames);
   const kind = KINDS[kname];
-  const domains = kind.editorOnly ? DOMAINS.filter((d) => d.editor) : DOMAINS;
+  let domains = kind.domains ?? (kind.editorOnly ? DOMAINS.filter((d) => d.editor) : DOMAINS);
+  if (kind.needs) domains = domains.filter(kind.needs);
   const d = pick(domains);
-  const s = base(d);
-  const pool = shuffle(kind.recipes);
-  const scenarios = [];
+  const s = (kind.base ?? base)(d);
+  const ctxOf = (r) => (kind.ctx ? kind.ctx(d, s, r) : contextSteps(kind, d, s, r));
+  const taken = new Set(kind.recipes);
+  const pool = [...shuffle(kind.recipes), ...shuffle((kind.more ?? []).filter((r) => !taken.has(r) && taken.add(r)))];
+  // Candidates, then as many as fit the target (estimated with the full context in every
+  // scenario, so a Background only makes a feature shorter than planned).
+  const cands = [];
   for (const r of pool) {
-    if (scenarios.length >= int(2, 4)) break;
+    if (cands.length >= MAX_SCENARIOS) break;
     const got = RECIPES[r](d, s);
-    if (got) scenarios.push({ r, ...got });
+    if (got) cands.push({ r, ...got });
   }
-  if (!scenarios.length) return null;
-  // A shared context goes to the Background (60%) or to each scenario.
-  // API scenarios about auth bring their own context, so they rule out a Background.
-  const ownCtx = (x) => kind.api && ["api_unauth", "api_forbidden"].includes(x.r);
+  if (!cands.length) return null;
+  const story = kind.story ?? ["h.as", "h.want", "h.so"];
+  let est = estimate([line(kind.head, s, false), ...story.map((k) => "  " + line(k, s, false))]);
+  const scenarios = [];
+  for (const x of cands) {
+    const steps = [x.title, ...ctxOf(x.r), ...x.given, ...(x.pre ?? []), ...x.when, ...x.then, ...(x.when2 ?? []), ...(x.then2 ?? [])];
+    const e = estimate(steps.map((st) => "    And " + stepText(st)));
+    // Stop where the length lands closest to the target.
+    if (scenarios.length && est + e / 2 > target) break;
+    est += e;
+    scenarios.push(x);
+  }
+  // A shared context goes to the Background (60%) or to each scenario. Scenarios that bring
+  // their own context (API auth, recent files, crash recovery) rule out a Background.
+  const ownCtx = (x) => x.ownCtx || (kind.api && ["api_unauth", "api_forbidden"].includes(x.r));
   const dropPage = (steps, x) => (needsPage(x) ? steps : steps.filter(([k]) => k !== "g.on_page"));
   // The Background keeps "I am on the page" only when every scenario wants it.
-  const shared = scenarios.reduce((acc, x) => dropPage(acc, x), contextSteps(kind, d, s, ""));
+  const shared = scenarios.reduce((acc, x) => dropPage(acc, x), ctxOf(""));
   const useBackground = shared.length > 0 && chance(0.6) && !scenarios.some(ownCtx);
   const part = (fn) => { partKeys = []; const lines = fn(); return Object.assign(lines, { keys: partKeys }); };
   const parts = [part(() => {
     const head = [line(kind.head, s)];
-    if (chance(0.8)) head.push(...(kind.story ?? ["h.as", "h.want", "h.so"]).map((k) => "  " + line(k, s)));
+    if (chance(0.8)) head.push(...story.map((k) => "  " + line(k, s)));
     return head;
   })];
   parts.head = 1;
   if (useBackground) { parts.push(part(() => [`  ${line("h.background", s)}`, ...renderSteps("    ", [["Given", shared]])])); parts.head = 2; }
   for (const x of scenarios) parts.push(part(() => {
     // With a Background that left the page out, scenarios that want it say it themselves.
-    const page = contextSteps(kind, d, s, x.r).filter(([k]) => k === "g.on_page");
-    const ctx = useBackground ? (needsPage(x) && !shared.some(([k]) => k === "g.on_page") ? page : [])
-      : dropPage(contextSteps(kind, d, s, x.r), x);
-    const given = [...ctx, ...x.given];
+    const page = ctxOf(x.r).filter(([k]) => k === "g.on_page");
+    const ctx = x.ownCtx ? [] : useBackground ? (needsPage(x) && !shared.some(([k]) => k === "g.on_page") ? page : [])
+      : dropPage(ctxOf(x.r), x);
+    // A recipe Given that repeats the context (Background or this scenario's) is dropped.
+    const said = new Set([...ctx, ...(useBackground ? shared : [])].map(stepText));
+    const given = [...ctx, ...x.given.filter((st) => !said.has(stepText(st)))];
     const lines = [`  ${line(x.title[0], x.title[1])}`, ...renderSteps("    ", given.length ? [["Given", given]] : [])];
     if (x.pre) lines.push(...renderSteps("    ", [[given.length ? "Then" : "Given", x.pre]]));
     lines.push(...renderSteps("    ", [["When", x.when], ["Then", x.then]]));
     if (x.when2) lines.push(...renderSteps("    ", [["When", x.when2], ["Then", x.then2]]));
     return lines;
   }));
-  return { kind: kname, domain: kind.auth || kind.global ? "app" : d.one, parts };
+  return { kind: kname, domain: kind.auth || kind.global ? "app" : (d.one ?? d.app ?? d.game), parts };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1005,13 +1037,15 @@ const tok = hf.text.Tokenizer.fromJSON(fs.readFileSync(TOKENIZER, "utf8"));
 const budget = CONTEXT - 2;
 const count = (text) => tok.encode(text, { addSpecialTokens: false }).length;
 
-const stats = { templates: Object.keys(STEPS).length, requested: COUNT, attempts: 0, duplicate: 0, trimmed: 0, too_long: 0,
+const stats = { templates: Object.keys(STEPS).length, context: CONTEXT, min_tokens: MIN_TOKENS, requested: COUNT, attempts: 0, duplicate: 0, trimmed: 0, too_long: 0,
   kept: 0, by_kind: {}, by_domain: {}, scenarios: 0 };
 const seen = new Set();
 const units = [];
 while (units.length < COUNT && stats.attempts < COUNT * 20) {
   stats.attempts++;
-  const ft = feature();
+  // Targets run past the budget by a scenario or two: features with small pools rarely reach
+  // the top, and the trim below brings overlong ones back under, which evens out the top bucket.
+  const ft = feature(int(MIN_TOKENS, budget + 128));
   if (!ft) continue;
   let parts = ft.parts;
   const head = parts.head;
@@ -1030,7 +1064,9 @@ while (units.length < COUNT && stats.attempts < COUNT * 20) {
 }
 stats.kept = units.length;
 const toks = units.map((u) => u.tokens).sort((a, b) => a - b);
-stats.tokens = { total: toks.reduce((a, b) => a + b, 0), p10: toks[Math.floor(toks.length * 0.1)], p50: toks[toks.length >> 1], p90: toks[Math.floor(toks.length * 0.9)], max: toks.at(-1) };
+const hist = {};
+for (const n of toks) { const b = Math.floor(n / 128) * 128; hist[`${b}-${b + 127}`] = (hist[`${b}-${b + 127}`] ?? 0) + 1; }
+stats.tokens = { histogram: hist, total: toks.reduce((a, b) => a + b, 0), p10: toks[Math.floor(toks.length * 0.1)], p50: toks[toks.length >> 1], p90: toks[Math.floor(toks.length * 0.9)], max: toks.at(-1) };
 stats.unused_templates = Object.entries(usage).filter(([, n]) => n === 0).map(([k]) => k);
 stats.template_usage = usage;
 

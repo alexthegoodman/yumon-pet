@@ -325,9 +325,14 @@ pub fn gherkin_eval_prompts() -> Vec<String> {
 }
 
 /// Procedural Gherkin continuations (scripts/gherkin/generate.mjs): its plain style, on
-/// recipe/vehicle/playlist/course, which the generator never uses.
+/// recipe/vehicle/playlist/course and on a comic editor, a podcast editor and two games,
+/// which the generator never uses.
 pub fn gherkin_proc_eval_prompts() -> Vec<String> {
     vec![
+        "Feature: Comic editor\n  As a comic artist\n  I want to split my comic into panels\n  So that I can change one part without touching the rest\n\n  Scenario:".to_string(),
+        "Feature: Podcast playback\n\n  Background:\n    Given I have a podcast \"Episode 12\" open\n\n  Scenario: Mute a track\n    Given".to_string(),
+        "Feature: Platforming in Moon Diver\n\n  Scenario: Collect a moon rock\n    Given I am playing the Crater Rim\n    And".to_string(),
+        "Feature: Shop and crafting\n  As a player\n  I want to survive on the island\n  So that I can build a raft\n\n  Scenario: Craft a stone axe\n    Given".to_string(),
         "Feature: Recipe form\n  As a cook\n  I want to save my recipes\n  So that I can cook them again\n\n  Scenario:".to_string(),
         "Feature: Vehicles API\n  As an API client\n  I want to create, read, update and delete vehicles over HTTP\n  So that other systems can work with vehicles\n\n  Background:\n    Given".to_string(),
         "Feature: Playlist toolbar\n\n  Scenario: Delete several playlists at once\n    Given".to_string(),
