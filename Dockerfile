@@ -94,10 +94,10 @@ WORKDIR /app
 # volume) so checkpoints survive the pod. No curriculum, so no --require-curriculum.
 COPY --from=builder /build/target/release/train_code ./train_code
 ARG TOKENIZER=yumon_bpe
-ARG CACHE=training-cache/massive-2/pretrain/samples.bin
-ARG CONFIG=configs/yumon-dec-base-pretrain-ngram-gated-engram-loop-runpod.json
+ARG CACHE=training-cache/massive-1024/pretrain/samples.bin
+ARG CONFIG=configs/yumon-dec-base-pretrain-ngram-gated-engram-loop-extended.json
 COPY ${TOKENIZER}/tokenizer.json ./yumon_bpe/tokenizer.json
-COPY ${CACHE} ./training-cache/massive-2/pretrain/samples.bin
+COPY ${CACHE} ./training-cache/massive-1024/pretrain/samples.bin
 COPY ${CONFIG} ./configs/runpod.json
 RUN ./train_code --config configs/runpod.json --check
 # Set the pod env var BATCH_PROBE=1 to run the batch-invariance/causality probe
