@@ -61,7 +61,7 @@ n-grams land on the same row on purpose instead of colliding at random.
 
 - python-train (`dec_model.py`) has neither the torus nor Engram. Its `NgramConfig(**ng)`
   raises on the `torus` key, so a pod run fails loudly instead of silently training without it.
-- `export_dec_safetensors` refuses `engram.som` (model.ts has no SOM heads).
+- `export_dec_safetensors` exports `engram.som` and the torus; hyperfield `examples/yumon/model.ts` runs them (`SomEngram`). The SOM rows are not precomputed per token.
 - `--ngram` / `--engram` CLI overrides parse the short spec, so they drop `torus` and `som`.
 - No ordering metric is logged during training (neighbour vs mean centroid distance, as in
   `som_orders_the_codebook`: 0.44 SOM vs 1.04 plain on a synthetic torus).

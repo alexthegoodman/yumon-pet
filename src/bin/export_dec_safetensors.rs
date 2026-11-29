@@ -37,13 +37,16 @@ const REPLIES: [&str; 2] = ["plants grow by taking in water and light.", "friend
 const GREEDY_TOKENS: usize = 40;
 
 /// Burn path -> Hyperfield name, and whether the tensor is a Linear weight (transposed).
-fn rename(path: &str, linear: bool, ngram_layers: &[usize], engram_layers: &[usize]) -> Result<Option<String>> {
+/// With `relu2`, `relu2_mlps.N` becomes the block's `mlp` and the width-1 SwiGLU placeholder is dropped.
+fn rename(path: &str, linear: bool, ngram_layers: &[usize], engram_layers: &[usize], relu2: bool) -> Result<Option<String>> {
     let parts: Vec<&str> = path.split('.').collect();
     let rest = |from: usize| parts[from..].join(".");
     let index = |s: &str| s.parse::<usize>().with_context(|| format!("bad index in {path}"));
     Ok(Some(match parts[0] {
         "token_head" => return Ok(None), // the tied model's unused 1 x 1 placeholder
         "attn_gates" => format!("blocks.{}.gate.{}", parts[1], rest(2)),
+        "relu2_mlps" => format!("blocks.{}.mlp.{}", parts[1], rest(2)),
+        "blocks" if relu2 && parts.get(2) == Some(&"mlp") => return Ok(None),
         "ngram" => format!("ngram.{}.{}", ngram_layers[index(parts[1])?], rest(2)),
         "engram" => {
             let layer = engram_layers[index(parts[1])?];
@@ -110,7 +113,7 @@ fn main() -> Result<()> {
     for snap in model.collect(None, None, false) {
         let path = snap.full_path();
         let linear = snap.module_type().as_deref() == Some("Struct:Linear") && path.ends_with(".weight");
-        let Some(name) = rename(&path, linear, &ngram_layers, &engram_layers)? else { continue };
+        let Some(name) = rename(&path, linear, &ngram_layers, &engram_layers, !config.mlp_kind.is_swiglu())? else { continue };
         let data = snap.to_data().map_err(|e| anyhow::anyhow!("{path}: {e:?}"))?;
         let mut shape = data.shape.clone();
         let mut values: Vec<f32> = data.convert::<f32>().to_vec().unwrap();
@@ -127,7 +130,6 @@ fn main() -> Result<()> {
     // MultiHeadEmbedding keeps its row offsets as a buffer.
     let mut engram_json = Value::Null;
     if let Some(e) = &config.engram {
-        if !e.som.is_empty() { bail!("engram.som (SOM heads) is not supported by the model.ts export yet"); }
         let mut layers = serde_json::Map::new();
         for (i, layer) in model.engram_layers().iter().enumerate() {
             let (multipliers, primes) = layer.hash_constants();
@@ -139,6 +141,13 @@ fn main() -> Result<()> {
             "layers": e.layers, "max_ngram": e.max_ngram, "heads": e.heads, "head_dim": e.head_dim,
             "table_rows": e.table_rows, "kernel": e.kernel, "pad_id": PAD_TOKEN, "hash": layers,
         });
+        // SOM heads (docs/SOM.md): rows after the hash heads' in the same table, key-major
+        // then N-Grammer head; model.ts rebuilds the coarse map from the torus.
+        if let Some(g) = config.ngram.as_ref().and_then(|n| n.grid()).filter(|_| !e.som.is_empty()) {
+            let som: Vec<Value> = e.som.iter().zip(e.som_sizes(&g))
+                .map(|(k, size)| json!({"order": k.order, "coarsen": k.coarsen, "size": size})).collect();
+            engram_json["som"] = json!(som);
+        }
     }
     let meta = BTreeMap::from([("source".to_string(), format!("{src}/model.bin")), ("format".to_string(), "yumon-dec burn export".to_string())]);
     write_safetensors(&out_dir.join("model.safetensors"), &tensors, &meta)?;
@@ -149,7 +158,7 @@ fn main() -> Result<()> {
         "vocab_size": config.vocab_size, "embed_dim": config.embed_dim, "n_layers": config.n_layers,
         "attn_heads": config.attn_heads, "ff_dim": config.ff_dim, "max_seq_len": config.max_seq_len,
         "token_embed_dim": config.token_embed_dim, "tie_embeddings": config.tie_embeddings,
-        "ngram": config.ngram.as_ref().map(|n| json!({"layers": n.layers, "num_clusters": n.num_clusters, "heads": n.heads})),
+        "ngram": config.ngram.as_ref().map(|n| json!({"layers": n.layers, "num_clusters": n.num_clusters, "heads": n.heads, "torus": n.torus})),
         "gated_attention": config.gated_attention,
         "mlp_kind": config.mlp_kind,
         "engram": engram_json,
@@ -157,7 +166,6 @@ fn main() -> Result<()> {
         "weights": "model.safetensors",
     });
     if config.jl.as_ref().is_some_and(|j| j.active()) { bail!("JL maps are not exported"); }
-    if !config.mlp_kind.is_swiglu() { bail!("only SwiGLU MLPs are exported"); }
     std::fs::write(out_dir.join("config.json"), serde_json::to_string_pretty(&json!({"model": model_cfg, "source": src}))?)?;
     std::fs::copy(src_dir.join("tokenizer.json"), out_dir.join("tokenizer.json"))?;
 
