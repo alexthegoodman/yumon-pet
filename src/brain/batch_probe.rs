@@ -137,18 +137,18 @@ pub fn run<B: Backend + FlashAttention>(device: &B::Device, o: &ProbeOptions) ->
     }
 
     // N-Grammer: width 64, 16 heads x 256 clusters (head_dim 4), as in the moon config.
-    let ngram = NgramConfig { layers: vec![0], num_clusters: 256, heads: 16, loss_weight: 0.25, seed: 1 };
+    let ngram = NgramConfig { layers: vec![0], num_clusters: 256, heads: 16, loss_weight: 0.25, seed: 1, torus: None, sigma: None, sigma_until: None };
     let layer = NgramLayer::<B>::new(&ngram, 64, 0, device);
     for &b in &o.batches {
         B::seed(device, 1000 + b as u64);
         let x = Tensor::<B, 3>::random([b, seq, 64], Distribution::Normal(0.0, 1.0), device);
-        let full = layer.forward(x.clone(), None, None, 0.25).x;
+        let full = layer.forward(x.clone(), None, None, 0.25, None).x;
         for r in sample_rows(b) {
-            let alone = layer.forward(x.clone().slice([r..r + 1]), None, None, 0.25).x;
+            let alone = layer.forward(x.clone().slice([r..r + 1]), None, None, 0.25, None).x;
             push(check("ngram", b, format!("row {r} alone"), rel_error(&values(alone), &values(full.clone().slice([r..r + 1])))));
         }
         let noise = Tensor::<B, 3>::random([b, seq - t - 1, 64], Distribution::Normal(0.0, 1.0), device);
-        let changed = layer.forward(x.slice_assign([0..b, t + 1..seq, 0..64], noise), None, None, 0.25).x;
+        let changed = layer.forward(x.slice_assign([0..b, t + 1..seq, 0..64], noise), None, None, 0.25, None).x;
         push(check("ngram", b, format!("positions <= {t} after later change"), rel_error(
             &values(changed.slice([0..b, 0..t + 1, 0..64])), &values(full.slice([0..b, 0..t + 1, 0..64])))));
     }

@@ -561,3 +561,15 @@ from 260 line templates, 17 domains and UI/API recipes (forms, lists, toolbars, 
 settings, sign in/up, reset, CRUD API); 12,000 features, 2.44M tokens in `training-cache/gherkin-proc`.
 `configs/yumon-gherkin-proc-loop1.json` (loop1, batch 4, 2 epochs, `eval_stage: "gherkin-proc"`, held-out domains
 recipe/vehicle/playlist/course). Smoke run passed; the real run is Alex's.
+
+Torus codebooks (2026-11-28): see docs/SOM.md (idea 1 of docs/SOL.md). `ngram.torus [rows, cols]` makes the
+N-Grammer centroids a self-organizing map: the centroid loss weights every centroid by a Gaussian of torus distance
+from the winner (`som_kernel`), sigma shrinking geometrically `sigma [start, end]` over `sigma_until` of training
+(defaults [max side / 2, 0.5], 0.5); progress reaches it via `CausalLmTrain::forward_train_at` ->
+`forward_aux_at`. Training-only (same forward, record, exports); sigma -> 0 = old loss. `engram.som [{order,
+coarsen}]` adds one lookup per N-Grammer head over n-grams of coarse torus blocks (dense when (cells+1)^order <=
+table_rows, else mod a prime), rows appended to the same table, codes from the latest N-Grammer at or before the
+layer, KV cache carries them. Configs `yumon-shinebird-torus-local.json` (torus only) and
+`yumon-shinebird-torus-engram-local.json` (+ SOM heads [3c2, 4c2], 4.40M vs 3.44M params). Not in python-train
+(its NgramConfig rejects `torus`) or the model.ts export (refuses `engram.som`); `--ngram`/`--engram` overrides
+drop the keys. Tests + a smoke run passed; real runs are Alex's.

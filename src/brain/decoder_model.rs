@@ -21,7 +21,7 @@ use super::{
     fixer::fix_json_syntax,
     flash_attn::backend::{FlashAttention, causal_flash_attention},
     jl::{JlProjection, JlSet, JlSite},
-    ngrammer::{NgramConfig, NgramLayer},
+    ngrammer::{NgramConfig, NgramLayer, Som},
     engram::{EngramConfig, EngramLayer, EngramState},
     looped::{self, LoopConfig, LoopStep},
     model::{GenerationResult, MLP, MLPConfig, RMSNorm, RMSNormConfig, Relu2Mlp, TEMPERATURE, TOP_K},
@@ -779,6 +779,13 @@ impl YumonDecBrainConfig {
         }
         if let Some(e) = &self.engram {
             e.validate(self.n_layers).expect("invalid engram config");
+            e.validate_som(self.ngram.as_ref().and_then(|n| n.grid())).expect("invalid engram.som");
+            if !e.som.is_empty() {
+                let ng = self.ngram.as_ref().expect("engram.som needs ngram");
+                for &l in &e.layers {
+                    assert!(ng.layers.iter().any(|&n| n <= l), "engram.som at block {l} needs an N-Grammer layer at or before it");
+                }
+            }
         }
         self.validate_loop().expect("invalid loop config");
         let linear = |from: usize, to: usize| LinearConfig::new(from, to).with_bias(false).init(device);
@@ -850,7 +857,8 @@ impl YumonDecBrainConfig {
                 }).collect()
             },
             engram: self.engram.as_ref().map_or_else(Vec::new, |e| {
-                (0..e.layers.len()).map(|i| EngramLayer::new(e, self.width_at(e.layers[i]), self.vocab_size, i, device)).collect()
+                let grid = self.ngram.as_ref().and_then(|n| n.grid());
+                (0..e.layers.len()).map(|i| EngramLayer::new(e, self.width_at(e.layers[i]), self.vocab_size, i, grid, device)).collect()
             }),
         }
     }
@@ -890,11 +898,9 @@ impl YumonDecBrainConfig {
     }
     /// Weights in the Engram layers (tables, projections, norms, convs).
     pub fn engram_param_count(&self) -> usize {
+        let grid = self.ngram.as_ref().and_then(|n| n.grid());
         self.engram.as_ref().map_or(0, |e| {
-            e.layers.iter().zip(e.primes()).map(|(&l, ps)| {
-                let w = self.width_at(l);
-                ps.iter().sum::<usize>() * e.head_dim + 2 * e.memory_dim() * w + 3 * w + e.kernel * w
-            }).sum()
+            e.layers.iter().zip(e.primes()).map(|(&l, ps)| e.layer_param_count(&ps, self.width_at(l), grid.as_ref())).sum()
         })
     }
     /// Weights in the JL maps (frozen unless jl.trainable).
@@ -926,10 +932,11 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let ropes = self.ropes(seq, &tokens.device());
         let mut x = self.embed(tokens.clone());
         let mut trace = Vec::with_capacity(self.blocks.len());
+        let mut codes = None;
         for (layer, block) in self.blocks.iter().enumerate() {
             x = self.residual_jl(layer, x);
-            x = self.ngram_train(layer, x, None, &mut None);
-            x = self.engram_train(layer, x, &tokens);
+            x = self.ngram_train(layer, x, None, &mut None, 1.0, &mut codes);
+            x = self.engram_train(layer, x, &tokens, &codes);
             let (next, mlp_in, mlp_out) = block.forward_probe(x, ropes.at(layer), self.block_maps(layer),
                 mlps.get(layer).and_then(Option::as_ref));
             trace.push((mlp_in, mlp_out));
@@ -1004,12 +1011,13 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let ropes = self.ropes(seq, &x_tokens.device());
         let mut x = self.dropout.forward(self.embed(x_tokens.clone()));
         let mut prelude = None;
+        let mut codes = None;
         for step in self.config.loop_steps() {
             let layer = step.layer;
             if step.pass == 0 {
                 x = self.residual_jl(layer, x);
-                x = self.ngram_train(layer, x, None, &mut None);
-                x = self.engram_train(layer, x, &x_tokens);
+                x = self.ngram_train(layer, x, None, &mut None, 1.0, &mut codes);
+                x = self.engram_train(layer, x, &x_tokens, &codes);
             }
             x = self.loop_entry(step, x, &mut prelude);
             x = self.blocks[layer].forward(x, ropes.at(layer), self.block_maps(layer));
@@ -1099,12 +1107,13 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         };
         let mut x = self.embed(tokens.clone());
         let mut prelude = None;
+        let mut codes = None;
         for step in self.config.loop_steps() {
             let layer = step.layer;
             if step.pass == 0 {
                 x = self.residual_jl(layer, x);
-                x = self.ngram_cached(layer, x, cache);
-                x = self.engram_cached(layer, x, &tokens, cache);
+                x = self.ngram_cached(layer, x, cache, &mut codes);
+                x = self.engram_cached(layer, x, &tokens, &codes, cache);
             }
             x = self.loop_entry(step, x, &mut prelude);
             x = self.blocks[layer].forward_cached(x, ropes.at(layer), self.block_maps(layer), cache.layer(step.slot));
@@ -1116,34 +1125,41 @@ impl<B: FlashAttention> YumonDecBrain<B> {
 
     /// The N-Grammer layer before block `layer`, over a whole sequence; adds its
     /// centroid loss to `aux`. `mask` is `[batch, seq]` (1.0 = real token, 0.0 = PAD).
-    fn ngram_train(&self, layer: usize, x: Tensor<B, 3>, mask: Option<Tensor<B, 2>>, aux: &mut Option<Tensor<B, 1>>) -> Tensor<B, 3> {
+    /// `progress` (0..=1) sets the SOM radius; `codes` gets the layer's cluster ids.
+    fn ngram_train(&self, layer: usize, x: Tensor<B, 3>, mask: Option<Tensor<B, 2>>, aux: &mut Option<Tensor<B, 1>>,
+        progress: f64, codes: &mut Option<Tensor<B, 3, Int>>) -> Tensor<B, 3> {
         let Some(i) = self.config.ngram_index(layer) else { return x };
-        let weight = self.config.active_ngram().map_or(0.0, |n| n.loss_weight);
-        let out = self.ngram[i].forward(x, None, mask, weight);
+        let ng = self.config.active_ngram().unwrap();
+        let som = ng.grid().map(|grid| Som { grid, sigma: ng.sigma_at(progress).unwrap() });
+        let out = self.ngram[i].forward(x, None, mask, ng.loss_weight, som);
         *aux = Some(match aux.take() { Some(a) => a + out.loss, None => out.loss });
+        *codes = Some(out.ids);
         out.x
     }
     /// The N-Grammer layer before block `layer` for cached decoding (one sequence):
     /// the first new token pairs with the last id the previous chunk left.
-    fn ngram_cached(&self, layer: usize, x: Tensor<B, 3>, cache: &mut KvCache<B>) -> Tensor<B, 3> {
+    fn ngram_cached(&self, layer: usize, x: Tensor<B, 3>, cache: &mut KvCache<B>, codes: &mut Option<Tensor<B, 3, Int>>) -> Tensor<B, 3> {
         let Some(i) = self.config.ngram_index(layer) else { return x };
         let slot = cache.ngram_slot(i);
-        let out = self.ngram[i].forward(x, slot.take(), None, 0.0);
+        let out = self.ngram[i].forward(x, slot.take(), None, 0.0, None);
         *slot = Some(out.last);
+        *codes = Some(out.ids);
         out.x
     }
 
-    /// The Engram layer before block `layer`, over whole sequences.
-    fn engram_train(&self, layer: usize, x: Tensor<B, 3>, tokens: &Tensor<B, 2, Int>) -> Tensor<B, 3> {
+    /// The Engram layer before block `layer`, over whole sequences; `codes` = the
+    /// latest N-Grammer layer's cluster ids (for SOM heads).
+    fn engram_train(&self, layer: usize, x: Tensor<B, 3>, tokens: &Tensor<B, 2, Int>, codes: &Option<Tensor<B, 3, Int>>) -> Tensor<B, 3> {
         let Some(i) = self.config.engram_index(layer) else { return x };
-        self.engram[i].forward(x, tokens.clone(), None).0
+        self.engram[i].forward(x, tokens.clone(), codes.clone(), None).0
     }
     /// The Engram layer before block `layer` for cached decoding: the new tokens' n-grams
     /// and conv taps reach back into what the previous chunk left.
-    fn engram_cached(&self, layer: usize, x: Tensor<B, 3>, tokens: &Tensor<B, 2, Int>, cache: &mut KvCache<B>) -> Tensor<B, 3> {
+    fn engram_cached(&self, layer: usize, x: Tensor<B, 3>, tokens: &Tensor<B, 2, Int>, codes: &Option<Tensor<B, 3, Int>>,
+        cache: &mut KvCache<B>) -> Tensor<B, 3> {
         let Some(i) = self.config.engram_index(layer) else { return x };
         let slot = cache.engram_slot(i);
-        let (x, state) = self.engram[i].forward(x, tokens.clone(), slot.take());
+        let (x, state) = self.engram[i].forward(x, tokens.clone(), codes.clone(), slot.take());
         *slot = Some(state);
         x
     }
@@ -1199,8 +1215,12 @@ impl<B: FlashAttention> YumonDecBrain<B> {
     /// Logits [batch, seq, vocab]. Right-padded input only (see module docs).
     pub fn forward(&self, tokens: Tensor<B, 2, Int>) -> Tensor<B, 3> { self.forward_aux(tokens).0 }
 
-    /// `forward` plus the N-Grammer centroid loss (zeros without N-Grammer layers).
-    pub fn forward_aux(&self, tokens: Tensor<B, 2, Int>) -> (Tensor<B, 3>, Tensor<B, 1>) {
+    /// `forward` plus the N-Grammer centroid loss (zeros without N-Grammer layers),
+    /// with the SOM radius of the end of training.
+    pub fn forward_aux(&self, tokens: Tensor<B, 2, Int>) -> (Tensor<B, 3>, Tensor<B, 1>) { self.forward_aux_at(tokens, 1.0) }
+
+    /// `forward_aux` at training `progress` (0..=1), which only sets the SOM radius.
+    pub fn forward_aux_at(&self, tokens: Tensor<B, 2, Int>, progress: f64) -> (Tensor<B, 3>, Tensor<B, 1>) {
         let device = tokens.device();
         let [_, seq] = tokens.dims();
         assert!(seq > 0 && seq <= self.config.max_seq_len);
@@ -1210,12 +1230,13 @@ impl<B: FlashAttention> YumonDecBrain<B> {
             .map(|_| tokens.clone().not_equal_elem(PAD_TOKEN as i32).float());
         let mut aux = None;
         let mut prelude = None;
+        let mut codes = None;
         for step in self.config.loop_steps() {
             let layer = step.layer;
             if step.pass == 0 {
                 x = self.residual_jl(layer, x);
-                x = self.ngram_train(layer, x, ngram_mask.clone(), &mut aux);
-                x = self.engram_train(layer, x, &tokens);
+                x = self.ngram_train(layer, x, ngram_mask.clone(), &mut aux, progress, &mut codes);
+                x = self.engram_train(layer, x, &tokens, &codes);
             }
             x = self.loop_entry(step, x, &mut prelude);
             x = self.blocks[layer].forward(x, ropes.at(layer), self.block_maps(layer));
@@ -1235,12 +1256,13 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         };
         let mut x = self.embed(tokens.clone());
         let mut prelude = None;
+        let mut codes = None;
         for step in self.config.loop_steps() {
             let layer = step.layer;
             if step.pass == 0 {
                 x = self.residual_jl(layer, x);
-                x = self.ngram_cached(layer, x, cache);
-                x = self.engram_cached(layer, x, &tokens, cache);
+                x = self.ngram_cached(layer, x, cache, &mut codes);
+                x = self.engram_cached(layer, x, &tokens, &codes, cache);
             }
             x = self.loop_entry(step, x, &mut prelude);
             x = self.blocks[layer].forward_cached(x, ropes.at(layer), self.block_maps(layer), cache.layer(step.slot));
@@ -2134,7 +2156,51 @@ mod tests {
             base().with_ngram(NgramConfig::parse("8x2@0").unwrap()).with_engram(Some(small("4x2x4@0,1")))
                 .with_jl(JlSet::parse("residual:8@1").ok()).with_gated_attention(AttnGate::Elementwise)
                 .with_tie_embeddings(true).with_token_embed_dim(Some(24)),
+            // SOM heads over a 4 x 2 torus: one hashed (order 3, 9^3 > 37 rows), one dense
+            // (order 2 over 2 blocks, 9 rows); codes from the N-Grammer at the same block,
+            // then from an earlier one.
+            base().with_ngram(Some(som_ngram("8x2@1"))).with_engram(Some(som_engram(small("3x2x4@1")))),
+            base().with_ngram(Some(som_ngram("8x2@0"))).with_engram(Some(som_engram(small("2x2x4@0,1")))),
         ]
+    }
+    fn som_ngram(spec: &str) -> NgramConfig {
+        let mut n = NgramConfig::parse(spec).unwrap().unwrap();
+        n.torus = Some([4, 2]);
+        n
+    }
+    fn som_engram(mut e: EngramConfig) -> EngramConfig {
+        e.som = vec![crate::brain::engram::SomKey { order: 3, coarsen: 1 }, crate::brain::engram::SomKey { order: 2, coarsen: 2 }];
+        e
+    }
+
+    /// Engram SOM keys: n-grams whose ids fall in the same coarse blocks share a row,
+    /// the first positions read the "before the sequence" cell, and a cached chunk
+    /// continues the history of the previous one.
+    #[test]
+    fn engram_som_keys() {
+        use crate::brain::engram::SomKey;
+        let device = Default::default();
+        let mut e = EngramConfig::parse("2x1x2@0").unwrap().unwrap();
+        e.table_rows = 100;
+        e.som = vec![SomKey { order: 2, coarsen: 2 }];
+        let grid = crate::brain::ngrammer::SomGrid { heads: 1, rows: 4, cols: 4 };
+        let layer = EngramLayer::<Inner>::new(&e, 8, 8192, 0, Some(grid), &device);
+        let base = e.primes()[0].iter().sum::<usize>() as i32;
+        // 2 x 2 blocks of a 4 x 4 torus: ids 0, 1, 4, 5 are block 0; 2, 3, 6, 7 block 1.
+        let codes = |ids: &[i32]| Tensor::<Inner, 3, Int>::from_ints(TensorData::new(ids.to_vec(), [1, ids.len(), 1]), &device);
+        let bos = Tensor::<Inner, 3, Int>::full([1, 1, 1], 16, &device);
+        let rows = |ids: &[i32], prev: Tensor<Inner, 3, Int>| -> Vec<i32> {
+            layer.som_ids(codes(ids), prev).into_data().convert::<i32>().to_vec().unwrap()
+        };
+        let a = rows(&[0, 2, 6], bos.clone());
+        let b = rows(&[5, 3, 7], bos.clone());
+        assert_eq!(a, b, "same blocks, same rows");
+        // key = cell[t] + 5 cell[t-1]; before the sequence is cell 4.
+        assert_eq!(a, vec![base + 20, base + 1, base + 6]);
+        let c = rows(&[0, 8, 6], bos);
+        assert_ne!(a[1], c[1], "a different block gets another row");
+        assert_eq!(rows(&[6], codes(&[2])), vec![a[2]], "history from the previous chunk");
+        assert_eq!(e.som_sizes(&grid), vec![25]);
     }
 
     /// Param count, the zero-init no-op, cached decoding with n-grams and conv taps
@@ -2253,7 +2319,7 @@ mod tests {
         let device = Default::default();
         let mut e = EngramConfig::parse("3x4x2@0").unwrap().unwrap();
         e.table_rows = 101;
-        let layer = EngramLayer::<Inner>::new(&e, 8, 8192, 0, &device);
+        let layer = EngramLayer::<Inner>::new(&e, 8, 8192, 0, None, &device);
         let primes = &e.primes()[0];
         let toks = |v: &[i32]| Tensor::<Inner, 2, Int>::from_ints(TensorData::new(v.to_vec(), [1, v.len()]), &device);
         let ids_of = |v: &[i32]| -> Vec<i64> {

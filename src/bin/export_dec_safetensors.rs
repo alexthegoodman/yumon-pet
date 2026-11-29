@@ -127,6 +127,7 @@ fn main() -> Result<()> {
     // MultiHeadEmbedding keeps its row offsets as a buffer.
     let mut engram_json = Value::Null;
     if let Some(e) = &config.engram {
+        if !e.som.is_empty() { bail!("engram.som (SOM heads) is not supported by the model.ts export yet"); }
         let mut layers = serde_json::Map::new();
         for (i, layer) in model.engram_layers().iter().enumerate() {
             let (multipliers, primes) = layer.hash_constants();

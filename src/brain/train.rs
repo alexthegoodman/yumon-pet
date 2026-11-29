@@ -1382,10 +1382,15 @@ trait CausalLmTrain: AutodiffModule<TrainBackend> + Sized {
     fn set_stage(&mut self, stage: TrainingStage);
     /// Logits and the weighted auxiliary loss (zero for dense models).
     fn forward_train(&self, tokens: Tensor<TrainBackend, 2, Int>) -> (Tensor<TrainBackend, 3>, Tensor<TrainBackend, 1>);
-    /// `forward_train` plus the fraction of tokens reaching each depth tier
+    /// `forward_train` at training `progress` (0..=1), for schedules inside the model
+    /// (the N-Grammer SOM radius); most models ignore it.
+    fn forward_train_at(&self, tokens: Tensor<TrainBackend, 2, Int>, _progress: f64) -> (Tensor<TrainBackend, 3>, Tensor<TrainBackend, 1>) {
+        self.forward_train(tokens)
+    }
+    /// `forward_train_at` plus the fraction of tokens reaching each depth tier
     /// (empty for models without adaptive depth).
-    fn forward_train_depth(&self, tokens: Tensor<TrainBackend, 2, Int>) -> (Tensor<TrainBackend, 3>, Tensor<TrainBackend, 1>, Vec<f64>) {
-        let (logits, aux) = self.forward_train(tokens);
+    fn forward_train_depth(&self, tokens: Tensor<TrainBackend, 2, Int>, progress: f64) -> (Tensor<TrainBackend, 3>, Tensor<TrainBackend, 1>, Vec<f64>) {
+        let (logits, aux) = self.forward_train_at(tokens, progress);
         (logits, aux, Vec::new())
     }
     fn depth_tier_names(&self) -> Vec<String> { Vec::new() }
@@ -1515,7 +1520,7 @@ impl CausalLmTrain for YumonMoeBrain<TrainBackend> {
         let (logits, aux, _expert_counts) = self.forward_with_aux(tokens);
         (logits, aux)
     }
-    fn forward_train_depth(&self, tokens: Tensor<TrainBackend, 2, Int>) -> (Tensor<TrainBackend, 3>, Tensor<TrainBackend, 1>, Vec<f64>) {
+    fn forward_train_depth(&self, tokens: Tensor<TrainBackend, 2, Int>, _progress: f64) -> (Tensor<TrainBackend, 3>, Tensor<TrainBackend, 1>, Vec<f64>) {
         let (logits, aux, counts) = self.forward_with_aux(tokens);
         let reach = self.depth_reach(&counts);
         (logits, aux, reach)
@@ -1621,6 +1626,10 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
         if let Some(ng) = &config.ngram {
             println!("N-Grammer: {} clusters x {} heads before blocks {:?}, {} weights, centroid loss weight {}.",
                 ng.num_clusters, ng.heads, ng.layers, config.ngram_param_count(), ng.loss_weight);
+            if let Some(g) = ng.grid() {
+                println!("N-Grammer SOM: {} x {} torus, sigma {:.2} -> {:.2} over the first {:.0}% of training.",
+                    g.rows, g.cols, ng.sigma_at(0.0).unwrap(), ng.sigma_at(1.0).unwrap(), 100.0 * ng.sigma_until.unwrap_or(0.5));
+            }
         }
         if !config.gated_attention.is_none() {
             println!("Gated attention ({:?}): {} gate weights.", config.gated_attention, config.gate_param_count());
@@ -1628,6 +1637,11 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
         if let Some(e) = &config.engram {
             println!("Engram: orders 2..={} x {} heads x {} dims, ~{} rows per head, before blocks {:?}, {} weights.",
                 e.max_ngram, e.heads, e.head_dim, e.table_rows, e.layers, config.engram_param_count());
+            if let Some(g) = config.ngram.as_ref().and_then(|n| n.grid()).filter(|_| !e.som.is_empty()) {
+                let keys: Vec<String> = e.som.iter().zip(e.som_sizes(&g))
+                    .map(|(k, rows)| format!("order {} over {}x{} blocks ({} rows)", k.order, k.coarsen, k.coarsen, rows)).collect();
+                println!("Engram SOM heads (x{} N-Grammer heads): {}.", g.heads, keys.join(", "));
+            }
         }
         if let Some(c) = &config.looped {
             println!("Looped: blocks {}-{} run {} times ({:?} inject), {} block applications from {} blocks.",
@@ -1657,6 +1671,9 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
     fn set_stage(&mut self, stage: TrainingStage) { self.config.0.training_stage = stage; }
     fn forward_train(&self, tokens: Tensor<TrainBackend, 2, Int>) -> (Tensor<TrainBackend, 3>, Tensor<TrainBackend, 1>) {
         self.forward_aux(tokens)
+    }
+    fn forward_train_at(&self, tokens: Tensor<TrainBackend, 2, Int>, progress: f64) -> (Tensor<TrainBackend, 3>, Tensor<TrainBackend, 1>) {
+        self.forward_aux_at(tokens, progress)
     }
     fn save_run(&self, dir: &str, tokenizer: &TokenizerKind, p: &RunProgress) -> Result<()> {
         let meta = DecMetadata {
@@ -2168,7 +2185,7 @@ where
                 // A probe re-runs this batch after the step; same seed, same dropout mask.
                 let probe_seed = optimizer.arms_next_step().then(|| (step as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 if let Some(seed) = probe_seed { <TrainBackend as Backend>::seed(device, seed); }
-                let (token_logits, aux_loss, reach) = model.forward_train_depth(tokens_t.clone());
+                let (token_logits, aux_loss, reach) = model.forward_train_depth(tokens_t.clone(), progress);
                 if !reach.is_empty() {
                     depth_window.0.resize(reach.len(), 0.0);
                     depth_window.0.iter_mut().zip(&reach).for_each(|(sum, r)| *sum += r);
@@ -2257,7 +2274,7 @@ where
                 if optimizer.probe_pending() {
                     // Same batch, same dropout, new parameters: y = g(x + s) - g(x).
                     <TrainBackend as Backend>::seed(device, probe_seed.unwrap_or_default());
-                    let (logits, aux, _) = model.forward_train_depth(tokens_t.clone());
+                    let (logits, aux, _) = model.forward_train_depth(tokens_t.clone(), progress);
                     let loss = weighted_token_ce(logits.reshape([current_batch_size * seq_len, vocab]), lang_target_t.clone(),
                         probe_weights_t, supervised, stage_cfg.smoothing) + aux.cast(burn::tensor::FloatDType::F32);
                     let (grads, group_grads) = split_grads(&model, loss.backward(), &param_groups);
