@@ -573,3 +573,11 @@ layer, KV cache carries them. Configs `yumon-shinebird-torus-local.json` (torus 
 `yumon-shinebird-torus-engram-local.json` (+ SOM heads [3c2, 4c2], 4.40M vs 3.44M params). Not in python-train
 (its NgramConfig rejects `torus`) or the model.ts export (refuses `engram.som`); `--ngram`/`--engram` overrides
 drop the keys. Tests + a smoke run passed; real runs are Alex's.
+
+Game-logic Gherkin (2026-11-29): see docs/GHERKIN.md "Game logic". `scripts/gherkin/game_logic.mjs` (importable: STEPS,
+ARCHETYPES, EVAL_PROMPTS; generates only when run) writes rule-style Gherkin that defines a 2D game (Background = world,
+Scenario = rule), 9 archetypes, TRAIN/TEST noun pools. `training-cache/gherkin-game` (10,000, 3.77M tokens), `-test` (400,
+TEST nouns), `gherkin-mixed` (old proc-512 + game). Configs `yumon-gherkin-game-maxfly.json` (specialist) and
+`yumon-gherkin-mixed-maxfly.json` (control), init the 512 maxfly; `eval_stage: "gherkin-game"`. `export_dec_safetensors
+--eval-cache <samples.bin>` scores a whole cache (same test set for every checkpoint). Both configs pass --check; not trained.
+Indie Machine compiles every generated feature (lib/gherkin-game).

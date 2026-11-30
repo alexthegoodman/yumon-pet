@@ -1,6 +1,7 @@
 //! Exports a decoder checkpoint (YumonDecBrain, model.bin) for Hyperfield.
 //!
 //!     cargo run --release --bin export_dec_safetensors -- <checkpoint dir> <out dir> [--eval-samples N]
+//!         [--eval-cache <samples.bin>]
 //!
 //! Writes into <out dir>:
 //!   model.safetensors  f32 weights under the names of hyperfield/examples/yumon/model.ts
@@ -14,7 +15,8 @@
 //!   eval.json          the run's held-out samples (the same file-level split train_code
 //!                      used) and the f32 loss on each, for hyperfield's compare page
 //! Reads code-config.json next to model.bin for the cache and split; without it there is
-//! no eval.json.
+//! no eval.json. `--eval-cache` scores every sample of another cache instead (no split), so
+//! several checkpoints can be compared on one test set (e.g. training-cache/gherkin-game-test).
 use anyhow::{Context, Result, bail};
 use burn::prelude::*;
 use burn_store::ModuleSnapshot;
@@ -96,9 +98,10 @@ fn logits(model: &YumonDecBrain<B>, ids: &[i32], device: &<B as Backend>::Device
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "usage: export_dec_safetensors <checkpoint dir> <out dir> [--eval-samples N]";
+    let usage = "usage: export_dec_safetensors <checkpoint dir> <out dir> [--eval-samples N] [--eval-cache <samples.bin>]";
     let (src, out) = (args.get(1).context(usage)?, args.get(2).context(usage)?);
     let eval_limit = args.iter().position(|a| a == "--eval-samples").map(|i| args[i + 1].parse::<usize>()).transpose()?;
+    let eval_cache = args.iter().position(|a| a == "--eval-cache").map(|i| args.get(i + 1).context(usage).cloned()).transpose()?;
     let (src_dir, out_dir) = (Path::new(src), Path::new(out));
     std::fs::create_dir_all(out_dir)?;
     let device = Default::default();
@@ -215,7 +218,7 @@ fn main() -> Result<()> {
     // Raw-continuation runs (Gherkin, pseudo-code): the run's own eval prompts as BOS + text,
     // no human prefix or separator, the way train_code previews them.
     let raw_stage = code.as_ref().and_then(|c| c.eval_stage.as_deref()).map(str::to_lowercase)
-        .filter(|s| matches!(s.as_str(), "pseudo" | "pseudo-code" | "pseudo_code" | "gherkin" | "gherkin-proc" | "gherkin_proc" | "code" | "raw_code" | "raw-code"));
+        .filter(|s| matches!(s.as_str(), "pseudo" | "pseudo-code" | "pseudo_code" | "gherkin" | "gherkin-proc" | "gherkin_proc" | "gherkin-game" | "gherkin_game" | "code" | "raw_code" | "raw-code"));
     let mut reference = json!({"backend": "burn wgpu f32", "cases": cases});
     if let (Some(stage), Some(code)) = (&raw_stage, &code) {
         let mut raw_cases = Vec::new();
@@ -232,24 +235,33 @@ fn main() -> Result<()> {
     std::fs::write(out_dir.join("reference.json"), serde_json::to_string(&reference)?)?;
     println!("wrote reference.json");
 
-    // Held-out samples: the split train_code made (full-cache mode).
-    let Some(code) = code else {
-        println!("no code-config.json: skipping eval.json");
-        return Ok(());
+    // Held-out samples: the split train_code made (full-cache mode), or all of --eval-cache.
+    let (validation, split) = if let Some(path) = &eval_cache {
+        let cache_path = Path::new(path);
+        let metadata = sample_cache::read_metadata(cache_path)?;
+        let max_seq_len = code.as_ref().map_or(config.max_seq_len, |c| c.max_seq_len);
+        let samples = sample_cache::load_cache_with_objective(cache_path, &tokenizer, TrainingStage::Language, max_seq_len, metadata.objective)?;
+        (samples, format!("whole cache {path}"))
+    } else {
+        let Some(code) = code.as_ref() else {
+            println!("no code-config.json: skipping eval.json");
+            return Ok(());
+        };
+        let cache_path = Path::new(&code.cache);
+        let metadata = sample_cache::read_metadata(cache_path)?;
+        anyhow::ensure!(metadata.seed == code.seed, "cache seed differs from the run's config");
+        anyhow::ensure!(code.drop_hardest_deciles == 0, "drop_hardest_deciles runs are not supported here");
+        let samples = sample_cache::load_cache_with_objective(cache_path, &tokenizer, TrainingStage::Language, code.max_seq_len, metadata.objective)?;
+        let held_out = code_corpus::validation_files(&samples, code)?;
+        (samples.into_iter().filter(|s| held_out.contains(&s.pair.0)).collect::<Vec<_>>(), "train_code full-cache (code_corpus::validation_files)".to_string())
     };
-    let cache_path = Path::new(&code.cache);
-    let metadata = sample_cache::read_metadata(cache_path)?;
-    anyhow::ensure!(metadata.seed == code.seed, "cache seed differs from the run's config");
-    anyhow::ensure!(code.drop_hardest_deciles == 0, "drop_hardest_deciles runs are not supported here");
-    let samples = sample_cache::load_cache_with_objective(cache_path, &tokenizer, TrainingStage::Language, code.max_seq_len, metadata.objective)?;
-    let held_out = code_corpus::validation_files(&samples, &code)?;
-    let validation: Vec<_> = samples.into_iter().filter(|s| held_out.contains(&s.pair.0)).collect();
+    let max_seq_len = code.as_ref().map_or(config.max_seq_len, |c| c.max_seq_len);
     let take = eval_limit.unwrap_or(validation.len()).min(validation.len());
     let sep_usize: Vec<usize> = sep.clone();
     let (mut nll, mut tokens_total, mut top1) = (0f64, 0usize, 0usize);
     let mut out_samples = Vec::new();
     for i in 0..take {
-        let (ids, targets, supervised) = build_moe_batch(&validation, &[i], &sep_usize, code.max_seq_len, false);
+        let (ids, targets, supervised) = build_moe_batch(&validation, &[i], &sep_usize, max_seq_len, false);
         if supervised == 0 { continue; }
         let used = ids.iter().zip(&targets).rposition(|(&a, &b)| a != PAD_TOKEN as i32 || b != PAD_TOKEN as i32).map_or(1, |p| p + 1);
         let (ids, targets) = (ids[..used].to_vec(), targets[..used].to_vec());
@@ -273,7 +285,7 @@ fn main() -> Result<()> {
         out_samples.len(), validation.len(), top1 as f64 / tokens_total as f64);
     std::fs::write(out_dir.join("eval.json"), serde_json::to_string(&json!({
         "heldOut": validation.len(), "samples": out_samples, "results": {"burn": f32_result},
-        "split": "train_code full-cache (code_corpus::validation_files)",
+        "split": split,
     }))?)?;
     println!("wrote eval.json");
     Ok(())

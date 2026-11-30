@@ -89,3 +89,58 @@ cargo run --release --bin train_code -- --config configs/yumon-gherkin-proc-loop
 held out, 2,940 batches per epoch), LR 1e-4 -> 1e-5, `eval_stage: "gherkin-proc"`
 (`gherkin_proc_eval_prompts`: openings on the held-out domains). Smoke run (64 samples, 16
 batches, 74 s on UHD 770): val loss 2.56, top-3 68%; replies still chat-style after 16 steps.
+
+## Game logic (2026-11-29)
+
+A specialist fine-tune for one domain: Gherkin that *defines* a small 2D game instead of testing
+an app. The Background is the world (arena, view, player, the things in it and how they move);
+each Scenario is one rule (When = trigger, Given = guards, Then = effects). Indie Machine's
+`/free-ai/game-logic` compiles it to TypeScript and plays it (indie-machine `lib/gherkin-game`).
+
+`scripts/gherkin/game_logic.mjs` holds the closed template set (122 templates, 86 step lines),
+the noun pools and nine archetypes: collect, dodge, catcher, shooter, chase (power-ups), platformer
+(side view, gravity, jump), breakout, keys and doors, survival. Rules are shuffled after each
+archetype's fixed ones and optional ones are dropped, so features vary. Importing the file only
+defines `STEPS`, `SINGULAR`, the closed slot lists, `pluralize`/`singularize`, `ARCHETYPES` and
+`EVAL_PROMPTS`; it generates only when run. Nouns must round-trip through `singularize` (checked
+at load). `--themes test` uses TEST pools that share no noun or game name with TRAIN (lantern,
+beetle, comet, martian, ...). Every template the generator uses is compiled by Indie Machine
+(`node tests/gherkin-game.test.mjs` there: all 10,400 features, 0 unmatched lines).
+
+```
+node scripts/gherkin/game_logic.mjs --out training-cache/gherkin-game --count 10000
+node scripts/gherkin/game_logic.mjs --out training-cache/gherkin-game-test --count 400 --themes test --seed 7
+cat training-cache/gherkin-proc-512/units.jsonl training-cache/gherkin-game/units.jsonl > training-cache/gherkin-mixed/units.jsonl
+for d in gherkin-game gherkin-game-test gherkin-mixed; do
+  cargo run --release --bin cache_samples -- --files training-cache/$d/units.jsonl --kind pseudo-code \
+    --output training-cache/$d/samples.bin --max-seq-len 512 --force
+done
+```
+
+Train set: 10,000 features, 3.77M tokens (p50 379, p90 466, max 510), 1,111 or 1,112 per archetype,
+no duplicates, every template used. Test set: 400 features from the TEST pools (seed 7).
+
+Runs (both init `checkpoints/yumon-gherkin-proc-512-maxfly`, same shape, batch 8, 2 epochs,
+LR 1e-4 -> 1e-5, validation 3%, `eval_stage: "gherkin-game"` = `gherkin_game_eval_prompts()`,
+eight openings with TEST nouns only):
+
+- `configs/yumon-gherkin-game-maxfly.json`: the specialist, game logic only. 9,700 train / 300
+  held out, 1,213 batches per epoch. out_dir `checkpoints/yumon-gherkin-game-maxfly`.
+- `configs/yumon-gherkin-mixed-maxfly.json`: the control, the old procedural Gherkin plus the same
+  game logic (22,000 features), so the generalist sees every game feature as often as the
+  specialist. 21,340 / 660, 2,668 batches per epoch. out_dir `checkpoints/yumon-gherkin-mixed-maxfly`.
+
+Both pass `train_code --check`. Neither has been trained.
+
+Comparing them on the same data (the runs' own validation splits differ):
+
+```
+# Held-out loss / top-1 on the 400 TEST-pool features (writes eval.json; --eval-cache is new)
+cargo run --release --bin export_dec_safetensors -- <run dir> <out dir> --eval-cache training-cache/gherkin-game-test/samples.bin
+# Does what it writes compile? Scores every eval round of the run's inference log
+# (indie-machine; lines matched to a template, rules, features with no unmatched line)
+node ../indie-machine/scripts/score-game-logic-log.mjs checkpoints/yumon-gherkin-game-maxfly checkpoints/yumon-gherkin-mixed-maxfly
+```
+
+For the page: export the specialist with `export_dec_safetensors`, quantize to int4 (hyperfield
+`npm run quantize:yumon`) and upload to Blob `yumon/gherkin-game-maxfly-int4/`.

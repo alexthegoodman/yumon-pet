@@ -342,6 +342,22 @@ pub fn gherkin_proc_eval_prompts() -> Vec<String> {
     ]
 }
 
+/// Game-logic Gherkin continuations (scripts/gherkin/game_logic.mjs): openings that use only the
+/// generator's TEST nouns and names (lantern, comet, martian, ...), never seen in training. Same
+/// list as `EVAL_PROMPTS` in game_logic.mjs.
+pub fn gherkin_game_eval_prompts() -> Vec<String> {
+    vec![
+        "Feature: Lantern Rush\n  Collect every lantern and keep away from the beetles\n\n  Background:\n    Given".to_string(),
+        "Feature: Comet Catch\n\n  Background:\n    Given the arena is 20 by 14 tiles\n    And the game is seen from above\n    And the player can only move left and right\n    And".to_string(),
+        "Feature: Martian Invasion\n  Shoot down every martian\n\n  Background:\n    Given".to_string(),
+        "Feature: Shelf Hopper\n\n  Background:\n    Given the arena is 24 by 12 tiles\n    And the game is seen from the side\n    And a floor runs along the bottom of the arena\n    And".to_string(),
+        "Feature: Panel Breaker\n  Break every panel without dropping the marble\n\n  Background:\n    Given".to_string(),
+        "Feature: Hatch Escape\n  Find the badge, open the hatch and reach the beacon\n\n  Background:\n    Given".to_string(),
+        "Feature: Yeti Night\n  Stay alive for 60 seconds\n\n  Background:\n    Given".to_string(),
+        "Feature: Wolf Hollow\n\n  Background:\n    Given the arena is 16 by 12 tiles\n    And the game is seen from above\n    And the player starts at the center\n    And the player has 3 lives\n    And there are 12 rubies at random places\n    And there are 2 wolves at random places\n    And the wolves chase the player at 3 tiles per second\n\n  Scenario: Touch a wolf\n    When the player touches a wolf\n    Then".to_string(),
+    ]
+}
+
 pub fn kilo_eval_prompts() -> Vec<String> {
     vec![
         "# [ derive ( Debug , Clone , Default ) ] pub struct T0 {".to_string(),
@@ -514,6 +530,7 @@ pub fn resolve_eval_prompts(config: &crate::brain::code_corpus::CodeConfig) -> V
             "pseudo" | "pseudo-code" | "pseudo_code" => pseudo_eval_prompts(),
             "gherkin" => gherkin_eval_prompts(),
             "gherkin-proc" | "gherkin_proc" => gherkin_proc_eval_prompts(),
+            "gherkin-game" | "gherkin_game" => gherkin_game_eval_prompts(),
             other => {
                 eprintln!("[warn] Unknown eval stage '{other}'; falling back to auto-detection");
                 auto_detect_eval_prompts(config)
@@ -546,7 +563,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
     let prompts = resolve_eval_prompts(config);
     // Pseudo-code, Gherkin and raw-code samples are plain continuations: eval prompts get no chat separator.
     let raw = config.eval_stage.as_deref().is_some_and(|s| matches!(s.to_lowercase().as_str(),
-        "pseudo" | "pseudo-code" | "pseudo_code" | "gherkin" | "gherkin-proc" | "gherkin_proc" | "code" | "raw_code" | "raw-code"));
+        "pseudo" | "pseudo-code" | "pseudo_code" | "gherkin" | "gherkin-proc" | "gherkin_proc" | "gherkin-game" | "gherkin_game" | "code" | "raw_code" | "raw-code"));
     crate::brain::decoder_model::RAW_CONTINUATION.store(raw, std::sync::atomic::Ordering::Relaxed);
     println!("Evaluation prompts: {} prompts loaded (stage: {})",
         prompts.len(),
