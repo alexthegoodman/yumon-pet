@@ -27,6 +27,7 @@ const CONTEXT = Number(args.context ?? 1024);
 const MIN_TOKENS = Number(args["min-tokens"] ?? 256);
 const MAX_SCENARIOS = Number(args["max-scenarios"] ?? 24);
 const SEED = Number(args.seed ?? 4815162342 % 2 ** 32);
+const MODE = args.mode ?? "all"; // all | api | ui
 const TOKENIZER = args.tokenizer ?? "yumon_bpe/tokenizer.json";
 const HYPERFIELD = args.hyperfield ?? "../hyperfield/dist/index.js";
 
@@ -945,7 +946,13 @@ for (const mod of [creative, games]) {
   for (const [k, v] of Object.entries(mod.RECIPES)) { if (k in RECIPES) throw new Error(`duplicate recipe ${k}`); RECIPES[k] = v; }
   for (const [k, v] of Object.entries(mod.KINDS)) KINDS[k] = { ...v, domains: mod.DOMAINS, base: mod.base };
 }
-const kindNames = Object.entries(KINDS).flatMap(([k, v]) => Array(v.w).fill(k));
+const activeKinds = Object.entries(KINDS).filter(([k, v]) => {
+  if (MODE === "api") return Boolean(v.api);
+  if (MODE === "ui") return !v.api && !(k in games.KINDS);
+  if (MODE === "all") return true;
+  throw new Error(`unknown --mode '${MODE}'; expected all, api, or ui`);
+});
+const kindNames = activeKinds.flatMap(([k, v]) => Array(v.w).fill(k));
 
 function contextSteps(kind, d, s, recipe) {
   if (kind.auth) return [];

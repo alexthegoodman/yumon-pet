@@ -1,0 +1,44 @@
+# Generates all Yumon Studio procedural datasets and packs samples.bin caches.
+# Usage: .\scripts\build_studio_caches.ps1 [-Count 10000] [-SkipPack]
+param(
+  [int]$Count = 10000,
+  [switch]$SkipPack
+)
+
+$ErrorActionPreference = "Stop"
+
+Write-Host "=== 1. Generating Gherkin IR datasets ($Count per domain) ==="
+node scripts/gherkin/generate.mjs --mode api --out training-cache/gherkin-crud-api --count $Count --context 512 --min-tokens 128
+node scripts/gherkin/generate.mjs --mode ui  --out training-cache/gherkin-ui-logic --count $Count --context 512 --min-tokens 128
+node scripts/gherkin/game_logic.mjs --out training-cache/gherkin-game --count $Count --context 512
+node scripts/gherkin/idea.mjs --out training-cache/gherkin-idea --count $Count --context 512
+node scripts/gherkin/ml_arch.mjs --out training-cache/gherkin-ml-arch --count $Count --context 512
+node scripts/gherkin/short_article.mjs --out training-cache/gherkin-article --count $Count --context 512
+node scripts/gherkin/motion_video.mjs --out training-cache/gherkin-motion --count $Count --context 512
+node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d --count $Count --context 512
+
+Write-Host "=== 2. Generating Non-Gherkin & Router datasets ($Count per domain) ==="
+node scripts/non_gherkin/generate.mjs --task router --out training-cache/ng-router --count $Count --context 512
+node scripts/non_gherkin/generate.mjs --task summarizer --out training-cache/ng-summarizer --count $Count --context 512
+node scripts/non_gherkin/generate.mjs --task extractor --out training-cache/ng-extractor --count $Count --context 512
+node scripts/non_gherkin/generate.mjs --task categorizer --out training-cache/ng-categorizer --count $Count --context 512
+
+if ($SkipPack) {
+  Write-Host "Skipping cache_samples (-SkipPack)."
+  exit 0
+}
+
+Write-Host "=== 3. Packing samples.bin caches ==="
+$dirs = @(
+  "gherkin-crud-api", "gherkin-ui-logic", "gherkin-game",
+  "gherkin-idea", "gherkin-ml-arch", "gherkin-article",
+  "gherkin-motion", "gherkin-3d",
+  "ng-router", "ng-summarizer", "ng-extractor", "ng-categorizer"
+)
+
+foreach ($d in $dirs) {
+  Write-Host "Packing training-cache/$d/samples.bin..."
+  cargo run --release --bin cache_samples -- --files "training-cache/$d/units.jsonl" --kind pseudo-code --output "training-cache/$d/samples.bin" --max-seq-len 512 --force
+}
+
+Write-Host "=== Done! ==="
