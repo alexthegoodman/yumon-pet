@@ -16,6 +16,7 @@ import path from "node:path";
 import { seed, int, pick, chance, shuffle, two, cap, an, sc } from "./lib.mjs";
 import * as creative from "./creative.mjs";
 import * as games from "./games.mjs";
+import { writeGrammar } from "./grammar.mjs";
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => {
   if (a.startsWith("--")) acc.push([a.slice(2), all[i + 1]]);
@@ -1080,6 +1081,7 @@ stats.template_usage = usage;
 fs.mkdirSync(OUT, { recursive: true });
 fs.writeFileSync(path.join(OUT, "units.jsonl"), units.map((u) => JSON.stringify(u)).join("\n") + "\n");
 fs.writeFileSync(path.join(OUT, "stats.json"), JSON.stringify(stats, null, 2) + "\n");
+writeGrammar(OUT, { generator: path.relative(process.cwd(), process.argv[1]).replaceAll("\\", "/"), steps: STEPS, usage, units, singular: SINGULAR });
 const preview = Object.keys(KINDS).flatMap((k) => units.filter((u) => u.kind === k).slice(0, 2))
   .map((u) => `## ${u.file} (${u.tokens} tokens)\n\n\`\`\`gherkin\n${u.text}\n\`\`\`\n`).join("\n");
 fs.writeFileSync(path.join(OUT, "preview.md"), `# Procedural Gherkin samples\n\n${preview}`);

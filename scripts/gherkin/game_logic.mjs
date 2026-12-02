@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { seed, int, pick, chance, shuffle, cap, an } from "./lib.mjs";
+import { writeGrammar } from "./grammar.mjs";
 
 // ---------------------------------------------------------------------------------------
 // Step templates. h. headers, t. scenario titles (free text for the compiler), g. setup and
@@ -556,6 +557,7 @@ async function main() {
   fs.mkdirSync(OUT, { recursive: true });
   fs.writeFileSync(path.join(OUT, "units.jsonl"), units.map((u) => JSON.stringify(u)).join("\n") + "\n");
   fs.writeFileSync(path.join(OUT, "stats.json"), JSON.stringify(stats, null, 2) + "\n");
+  writeGrammar(OUT, { generator: path.relative(process.cwd(), process.argv[1]).replaceAll("\\", "/"), steps: STEPS, usage, units, singular: SINGULAR });
   const preview = kinds.flatMap((k) => units.filter((u) => u.kind === k).slice(0, 2))
     .map((u) => `## ${u.file} (${u.tokens} tokens)\n\n\`\`\`gherkin\n${u.text}\n\`\`\`\n`).join("\n");
   fs.writeFileSync(path.join(OUT, "preview.md"), `# Procedural game-logic Gherkin samples\n\n${preview}`);

@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { writeGrammar } from "./grammar.mjs";
 
 function mulberry32(a) {
   return () => {
@@ -146,6 +147,7 @@ export async function runGherkinGenerator({
   fs.mkdirSync(OUT, { recursive: true });
   fs.writeFileSync(path.join(OUT, "units.jsonl"), units.map((u) => JSON.stringify(u)).join("\n") + "\n");
   fs.writeFileSync(path.join(OUT, "stats.json"), JSON.stringify(stats, null, 2) + "\n");
+  writeGrammar(OUT, { generator: path.relative(process.cwd(), process.argv[1]).replaceAll("\\", "/"), steps, usage, units });
   const preview = kinds.flatMap((k) => units.filter((u) => u.kind === k).slice(0, 2))
     .map((u) => `## ${u.file} (${u.tokens} tokens)\n\n\`\`\`gherkin\n${u.text}\n\`\`\`\n`).join("\n");
   fs.writeFileSync(path.join(OUT, "preview.md"), `# ${title}\n\n${preview}`);

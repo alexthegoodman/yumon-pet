@@ -9,6 +9,7 @@
 //!   config.json        {"model": ...} for model.ts: the decoder config, plus each Engram
 //!                      layer's hash multipliers and primes (StdRng draws, not in the record)
 //!   tokenizer.json     copied
+//!   grammar.json       copied when the run has one: the Gherkin step templates it was trained on
 //!   reference.json     Burn logits of a few prompts and their cached greedy replies (WGPU);
 //!                      for a raw-continuation eval_stage (gherkin, pseudo, code) also
 //!                      `rawCases`: greedy continuations of the run's eval prompts (BOS + text)
@@ -171,6 +172,13 @@ fn main() -> Result<()> {
     if config.jl.as_ref().is_some_and(|j| j.active()) { bail!("JL maps are not exported"); }
     std::fs::write(out_dir.join("config.json"), serde_json::to_string_pretty(&json!({"model": model_cfg, "source": src}))?)?;
     std::fs::copy(src_dir.join("tokenizer.json"), out_dir.join("tokenizer.json"))?;
+    // The step templates the run was trained on (train.rs pins them next to model.bin).
+    if src_dir.join("grammar.json").is_file() {
+        std::fs::copy(src_dir.join("grammar.json"), out_dir.join("grammar.json"))?;
+        println!("copied grammar.json");
+    } else {
+        let _ = std::fs::remove_file(out_dir.join("grammar.json"));
+    }
 
     // Reference logits and cached greedy replies.
     let human = human_prefix_for(&tokenizer);

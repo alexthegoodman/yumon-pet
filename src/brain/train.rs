@@ -714,6 +714,11 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
             anyhow::ensure!(previous["cache"] == identity["cache"], "checkpoint cache identity differs; use a new out_dir");
         }
         std::fs::write(identity_path, serde_json::to_vec_pretty(&identity)?)?;
+        // Gherkin datasets carry the step templates they were written with (scripts/gherkin/
+        // grammar.mjs); pin them to the run so a later regeneration cannot change what it means.
+        if let Some(grammar) = config.cache.parent().map(|d| d.join("grammar.json")).filter(|p| p.is_file()) {
+            std::fs::copy(&grammar, run_dir.join("grammar.json"))?;
+        }
         let device = <TrainBackend as Backend>::Device::default();
         if config.adaptive_loss.is_some() || config.jl.is_some() || config.ngram.is_some() || !config.gated_attention.is_none()
             || !config.mlp_kind.is_swiglu()
