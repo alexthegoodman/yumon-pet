@@ -4,7 +4,7 @@
   "cache": "training-cache/gherkin-3d/samples.bin",
   "tokenizer": "yumon_bpe",
   "init_checkpoint": "checkpoints/yumon-gherkin-proc-512-maxfly/code_128h_8l_8a_512ff_512len_b8_DecoderOnly_f32_tok256_ngram64x8_at0_som16x4_sig4-0.5_until0.25_engram4x3x16_r8192_som3c2-4c2_at1-5_loop3x2-4_gatee_relu2_tied",
-  "max_seq_len": 512,
+  "max_seq_len": 1024,
   "exclude_dirs": [
     ".git",
     "target",

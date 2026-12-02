@@ -137,6 +137,23 @@ export async function runGherkinGenerator({
     stats.by_kind[kind] = (stats.by_kind[kind] ?? 0) + 1;
     units.push({ repo, file: `${kind}/${units.length}`, kind, domain: ft.domain, tokens, text });
   }
+  // --import <units.jsonl>[,<units.jsonl>]: units written elsewhere in this generator's grammar
+  // (asset_3d_import.mjs) join the dataset, so grammar.json's coverage check covers them too.
+  if (args.import) {
+    stats.imported = { kept: 0, too_long: 0, duplicate: 0 };
+    for (const file of args.import.split(",")) {
+      for (const raw of fs.readFileSync(file, "utf8").split("\n").filter(Boolean)) {
+        const u = JSON.parse(raw);
+        if (u.tokens > budget) { stats.imported.too_long++; continue; }
+        const key = u.text.toLowerCase();
+        if (seen.has(key)) { stats.imported.duplicate++; continue; }
+        seen.add(key);
+        stats.imported.kept++;
+        stats.by_kind[u.kind] = (stats.by_kind[u.kind] ?? 0) + 1;
+        units.push(u);
+      }
+    }
+  }
   stats.kept = units.length;
   const toks = units.map((u) => u.tokens).sort((a, b) => a - b);
   stats.tokens = toks.length
@@ -148,7 +165,8 @@ export async function runGherkinGenerator({
   fs.writeFileSync(path.join(OUT, "units.jsonl"), units.map((u) => JSON.stringify(u)).join("\n") + "\n");
   fs.writeFileSync(path.join(OUT, "stats.json"), JSON.stringify(stats, null, 2) + "\n");
   writeGrammar(OUT, { generator: path.relative(process.cwd(), process.argv[1]).replaceAll("\\", "/"), steps, usage, units });
-  const preview = kinds.flatMap((k) => units.filter((u) => u.kind === k).slice(0, 2))
+  const previewKinds = [...kinds, ...Object.keys(stats.by_kind).filter((k) => !kinds.includes(k))];
+  const preview = previewKinds.flatMap((k) => units.filter((u) => u.kind === k).slice(0, 2))
     .map((u) => `## ${u.file} (${u.tokens} tokens)\n\n\`\`\`gherkin\n${u.text}\n\`\`\`\n`).join("\n");
   fs.writeFileSync(path.join(OUT, "preview.md"), `# ${title}\n\n${preview}`);
   const { template_usage, ...brief } = stats;

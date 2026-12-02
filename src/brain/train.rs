@@ -1622,12 +1622,15 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
             println!("Embedding table {} x {table}, projected to width {}{}.", config.vocab_size, config.embed_dim,
                 if config.tie_embeddings && table != head { format!("; tied head projects {head} back to {table}") } else { String::new() });
         }
-        let same = |saved: &YumonDecBrainConfig| saved.vocab_size == config.vocab_size && saved.embed_dim == config.embed_dim
+        // Weights don't depend on max_seq_len (RoPE is computed per forward), so a fine-tune may
+        // extend the base's context; resumed runs must still match exactly.
+        let same_weights = |saved: &YumonDecBrainConfig| saved.vocab_size == config.vocab_size && saved.embed_dim == config.embed_dim
             && saved.ff_dim == config.ff_dim && saved.n_layers == config.n_layers
-            && saved.attn_heads == config.attn_heads && saved.max_seq_len == config.max_seq_len
+            && saved.attn_heads == config.attn_heads
             && saved.jl == config.jl && saved.ngram == config.ngram && saved.token_embed_dim == config.token_embed_dim
             && saved.gated_attention == config.gated_attention && saved.mlp_kind == config.mlp_kind
             && saved.engram == config.engram && saved.looped == config.looped;
+        let same = |saved: &YumonDecBrainConfig| same_weights(saved) && saved.max_seq_len == config.max_seq_len;
         // Decoder runs named `_tied` before tying existed hold untied weights.
         let same_tie = |saved: &YumonDecBrainConfig| -> Result<()> {
             anyhow::ensure!(saved.tie_embeddings == config.tie_embeddings,
@@ -1675,8 +1678,15 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
         if !run_dir.join("model.bin").exists() {
             if let Some(init_path) = &run_cfg.init_checkpoint {
                 println!("Initializing decoder weights from base checkpoint: {}", init_path.display());
-                let (m, checkpoint_tokenizer, saved) = Self::load(init_path.to_str().unwrap(), device)?;
-                anyhow::ensure!(same(&saved), "Base decoder checkpoint configuration differs from requested fine-tuning run");
+                let (mut m, checkpoint_tokenizer, saved) = Self::load(init_path.to_str().unwrap(), device)?;
+                anyhow::ensure!(same_weights(&saved), "Base decoder checkpoint configuration differs from requested fine-tuning run");
+                anyhow::ensure!(saved.max_seq_len <= config.max_seq_len,
+                    "fine-tune max_seq_len {} is shorter than the base's {}", config.max_seq_len, saved.max_seq_len);
+                if saved.max_seq_len < config.max_seq_len {
+                    println!("Extending context {} -> {} (positions past {} are new to the base).",
+                        saved.max_seq_len, config.max_seq_len, saved.max_seq_len);
+                    m.config.0.max_seq_len = config.max_seq_len;
+                }
                 same_tie(&saved)?;
                 ensure_same_tokenizer(tokenizer, &checkpoint_tokenizer)?;
                 return Ok((m, 0));
