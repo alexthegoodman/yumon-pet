@@ -97,6 +97,7 @@ fn check(old: &YumonDecBrainConfig, new: &YumonDecBrainConfig, plan: &GrowPlan) 
         }
         _ => bail!("engram present in only one of base / target"),
     }
+    ensure!(old.dca.is_none() && new.dca.is_none(), "growing DCA models is not supported");
     match (&old.looped, &new.looped) {
         (None, None) => {}
         (Some(a), Some(b)) => {

@@ -142,7 +142,7 @@ def main():
         code_cfg = json.load(f)
     if code_cfg.get("curriculum") or code_cfg.get("docs") or code_cfg.get("blt"):
         raise SystemExit("curriculum/docs/blt configs are not ported; use a full Pet text cache config")
-    for key in ("adaptive_loss", "adaptive_depth", "optimizer", "init_checkpoint"):
+    for key in ("adaptive_loss", "adaptive_depth", "optimizer", "init_checkpoint", "dca"):
         if code_cfg.get(key):
             raise SystemExit(f"config key {key!r} is not ported")
     cfg = DecConfig.from_code_config(code_cfg)

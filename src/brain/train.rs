@@ -280,6 +280,8 @@ pub struct RunConfig {
     pub engram: Option<crate::brain::engram::EngramConfig>,
     /// Decoder-only looped core (brain::looped).
     pub looped: Option<crate::brain::looped::LoopConfig>,
+    /// Decoder-only DeepCrossAttention (brain::dca).
+    pub dca: Option<crate::brain::dca::DcaConfig>,
 }
 
 /// Number of held-out prompts run through the model every time we do a
@@ -702,7 +704,21 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
     if let Some(blt) = &config.blt {
         return crate::brain::blt::run(config, blt, &tokenizer, prepared, &prompts, check_only);
     }
-    if check_only { return Ok(()); }
+    if check_only {
+        if config.architecture == code_corpus::CodeArchitecture::DecoderOnly {
+            let dec = YumonDecBrainConfig::new(tokenizer.vocab_size(), TrainingStage::Language)
+                .with_embed_dim(config.embed_dim).with_n_layers(config.n_layers).with_attn_heads(config.attn_heads)
+                .with_ff_dim(config.ff_dim).with_max_seq_len(config.max_seq_len).with_jl(config.jl.clone())
+                .with_ngram(config.ngram.clone()).with_gated_attention(config.gated_attention)
+                .with_mlp_kind(config.mlp_kind).with_engram(config.engram.clone()).with_looped(config.looped.clone())
+                .with_dca(config.dca.clone()).with_tie_embeddings(config.tie_embeddings)
+                .with_token_embed_dim(config.token_embed_dim.filter(|&d| d != config.embed_dim));
+            println!("Decoder-only: {:.2}M parameters ({:.2}M Engram, {:.3}M DCA), {} block applications.",
+                dec.param_count() as f64 / 1e6, dec.engram_param_count() as f64 / 1e6,
+                dec.dca_param_count() as f64 / 1e6, dec.loop_steps().len());
+        }
+        return Ok(());
+    }
 
     {
         let architecture = match config.architecture {
@@ -755,6 +771,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
                 + &config.ngram.as_ref().map_or(String::new(), |n| n.tag())
                 + &config.engram.as_ref().map_or(String::new(), |e| e.tag())
                 + &config.looped.as_ref().map_or(String::new(), |c| c.tag())
+                + &config.dca.as_ref().map_or(String::new(), |d| d.tag())
                 + config.gated_attention.tag()
                 + config.mlp_kind.tag()
                 + if config.tie_embeddings { "_tied" } else { "" },
@@ -787,6 +804,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
             mlp_kind: config.mlp_kind,
             engram: config.engram.clone(),
             looped: config.looped.clone(),
+            dca: config.dca.clone(),
         };
         let run_dir = config.out_dir.join(&run.name);
         std::fs::create_dir_all(&run_dir)?;
@@ -806,7 +824,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
         let device = <TrainBackend as Backend>::Device::default();
         if config.adaptive_loss.is_some() || config.jl.is_some() || config.ngram.is_some() || !config.gated_attention.is_none()
             || !config.mlp_kind.is_swiglu()
-            || config.engram.is_some() || config.looped.is_some() {
+            || config.engram.is_some() || config.looped.is_some() || config.dca.is_some() {
             // Adaptive-loss and JL experiment arms must share initialization and dropout streams.
             <TrainBackend as Backend>::seed(&device, config.seed);
         }
@@ -1699,6 +1717,7 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
             .with_mlp_kind(run_cfg.mlp_kind)
             .with_engram(run_cfg.engram.clone())
             .with_looped(run_cfg.looped.clone())
+            .with_dca(run_cfg.dca.clone())
             .with_tie_embeddings(run_cfg.tie_embeddings)
             .with_token_embed_dim(run_cfg.token_embed_dim);
         println!("Decoder-only: {:.2}M parameters, flash attention, BalancedCheckpointing{}.",
@@ -1717,7 +1736,8 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
             && saved.jl == config.jl && saved.ngram == config.ngram && saved.token_embed_dim == config.token_embed_dim
             && saved.gated_attention == config.gated_attention && saved.mlp_kind == config.mlp_kind
             && saved.engram == config.engram && saved.looped == config.looped;
-        let same = |saved: &YumonDecBrainConfig| same_weights(saved) && saved.max_seq_len == config.max_seq_len;
+        let same = |saved: &YumonDecBrainConfig| same_weights(saved) && saved.dca == config.dca
+            && saved.max_seq_len == config.max_seq_len;
         // Decoder runs named `_tied` before tying existed hold untied weights.
         let same_tie = |saved: &YumonDecBrainConfig| -> Result<()> {
             anyhow::ensure!(saved.tie_embeddings == config.tie_embeddings,
@@ -1762,11 +1782,24 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
         if !config.mlp_kind.is_swiglu() {
             println!("Squared-ReLU MLPs: {} hidden units per block.", config.ff_dim);
         }
+        if let Some(d) = &config.dca {
+            println!("DCA: last {} block outputs{} + middle sum + input as separate entries, q/k/v mixes per block \
+                application ({}), {} weights.", d.k, if d.prelude { " + loop prelude" } else { "" },
+                config.loop_steps().len(), config.dca_param_count());
+        }
         if !run_dir.join("model.bin").exists() {
             if let Some(init_path) = &run_cfg.init_checkpoint {
                 println!("Initializing decoder weights from base checkpoint: {}", init_path.display());
                 let (mut m, checkpoint_tokenizer, saved) = Self::load(init_path.to_str().unwrap(), device)?;
                 anyhow::ensure!(same_weights(&saved), "Base decoder checkpoint configuration differs from requested fine-tuning run");
+                match (&saved.dca, &config.dca) {
+                    (a, b) if a == b => {}
+                    (None, Some(d)) => {
+                        println!("Retrofitting DCA ({}) onto the base checkpoint.", d.tag());
+                        m = m.with_dca(d.clone(), device);
+                    }
+                    _ => anyhow::bail!("base decoder checkpoint has dca {:?}, run asks for {:?}", saved.dca, config.dca),
+                }
                 anyhow::ensure!(saved.max_seq_len <= config.max_seq_len,
                     "fine-tune max_seq_len {} is shorter than the base's {}", config.max_seq_len, saved.max_seq_len);
                 if saved.max_seq_len < config.max_seq_len {
@@ -1815,6 +1848,7 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
             mlp_kind:       self.config.mlp_kind,
             engram:         self.config.engram.clone(),
             looped:         self.config.looped.clone(),
+            dca:            self.config.dca.clone(),
             tie_embeddings: self.config.tie_embeddings,
             token_embed_dim: self.config.token_embed_dim,
         };
@@ -2799,6 +2833,7 @@ fn generate_run_configs(batch_size_option: usize, architecture: Architecture) ->
                                     mlp_kind: MlpKind::Swiglu,
                                     engram: None,
                                     looped: None,
+                                    dca: None,
                                 });
                             }
                         }

@@ -95,6 +95,7 @@ fn code_curriculum_gpu_all_architectures_resume_and_causal_targets() -> Result<(
             mlp_kind: Default::default(),
             engram: None,
             looped: None,
+            dca: None,
         };
         let path = directory.join(&run.name);
         std::fs::create_dir_all(&path)?;

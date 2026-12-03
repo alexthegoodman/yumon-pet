@@ -595,4 +595,16 @@ draws a Three.js object (geometry type + shape params, posture, median size) fro
 `scripts/gherkin/asset_3d_v4.ts` (Node 24 runs the .ts; yumon-search `src/studio/render/asset4.ts` must
 stay identical). `training-cache/gherkin-3d-v4-threejs` (+ `-test`) with samples.bin: 47.1 tokens/part
 (v3 71.3), 20.8 parts/asset. `configs/studio/yumon-studio-asset-3d-v3-w384.json` now points at it.
-Procedural generator and planner are still v3.
+Procedural generator and planner are still v3. Trained as `checkpoints/yumon-studio-asset-3d-v4` (10.38M, looped),
+exported + int8 linked into Yumon Studio (held-out f32 loss 0.7329, top-1 80.5%).
+
+DeepCrossAttention (2026-12-03): see docs/DCA.md (Heddes et al. 2025, arXiv 2502.06785). Decoder-only config
+section `dca {k, prelude, score_norm}` (`src/brain/dca.rs`; `train_code --dca K[+prelude][+raw]`): per loop step,
+a stack [input, prelude?, middle sum, last k outputs] and three GRN-v3 mixes (b init 1, prelude 0; w ~ N(0, 1e-3)
+since Burn's relu grad at 0 is 0; scores on RMS-normed entries by default) give each block its q/k/v inputs; the
+block pushes attn + mlp; a last mix feeds the final norm. Replaces loop injection (`inject` must be `none`). The
+four forward loops are now one `trunk` (`Pass::Full`/`Cached`, `Stream::Plain`/`Dca`). `YumonDecBrain.dca` is the
+last record field (`EngramDecBrain` = previous layout); `with_dca` retrofits via init_checkpoint; `--check` prints
+param counts. Not in export_dec_safetensors / grow_dec / forward_probe / python-train. Configs
+`configs/decoder-base/yumon-wavebird-128m-dca.json` (128.45M, 28 applications) and `-64m-dca.json` (63.73M, 22).
+UHD 770, 64M, b2: 1.42 s/batch without, 1.70 with. Tests pass; real runs are Alex's.

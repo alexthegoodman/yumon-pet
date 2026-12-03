@@ -170,6 +170,7 @@ fn main() -> Result<()> {
         "weights": "model.safetensors",
     });
     if config.jl.as_ref().is_some_and(|j| j.active()) { bail!("JL maps are not exported"); }
+    if config.dca.is_some() { bail!("DCA mixes are not exported (model.ts has no DCA yet)"); }
     std::fs::write(out_dir.join("config.json"), serde_json::to_string_pretty(&json!({"model": model_cfg, "source": src}))?)?;
     std::fs::copy(src_dir.join("tokenizer.json"), out_dir.join("tokenizer.json"))?;
     // The step templates the run was trained on (train.rs pins them next to model.bin).

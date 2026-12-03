@@ -55,6 +55,9 @@ fn main() -> anyhow::Result<()> {
         /// block, inject none | add | add_norm), e.g. `2x2-5`.
         #[arg(long = "loop")]
         looped: Option<String>,
+        /// DeepCrossAttention arm (docs/DCA.md): `none` or `K[+prelude][+raw]`, e.g. `2+prelude`.
+        #[arg(long)]
+        dca: Option<String>,
         /// Gated attention arm (docs/GATED_ATTENTION.md): none | headwise | elementwise.
         #[arg(long)]
         gate: Option<String>,
@@ -126,6 +129,10 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(spec) = &args.looped {
         config.looped = yumon_pet::brain::looped::LoopConfig::parse(spec)?;
+        config.validate()?;
+    }
+    if let Some(spec) = &args.dca {
+        config.dca = yumon_pet::brain::dca::DcaConfig::parse(spec)?;
         config.validate()?;
     }
     if let Some(spec) = &args.gate {

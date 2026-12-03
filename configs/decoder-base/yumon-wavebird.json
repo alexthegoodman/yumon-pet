@@ -1,0 +1,56 @@
+{
+  "architecture": "decoder-only",
+  "cache": "training-cache/massive-512/pretrain/samples.bin",
+  "tokenizer": "yumon_bpe",
+  "max_seq_len": 512,
+  "exclude_dirs": [
+    ".git",
+    "target",
+    "node_modules"
+  ],
+  "seed": 4815162342,
+  "vocab_size": 8192,
+  "token_embed_dim": 512,
+  "embed_dim": 512,
+  "n_layers": 16,
+  "attn_heads": 8,
+  "mlp_kind": "relu2",
+  "ff_dim": 2048,
+  "batch_size": 2,
+  "epochs": 2,
+  "first_lr": 0.00003,
+  "last_lr": 0.000003,
+  "validation_fraction": 0.0005,
+  "out_dir": "checkpoints/yumon-wavebird-100m-balanced",
+  "tie_embeddings": true,
+  "eval_stage": "base",
+  "ngram": {
+    "layers": [0],
+    "num_clusters": 128,
+    "heads": 8,
+    "loss_weight": 0.25,
+    "seed": 1,
+    "torus": [16, 8],
+    "sigma": [4, 0.5],
+    "sigma_until": 0.25
+  },
+  "gated_attention": "elementwise",
+  "engram": {
+    "layers": [3, 10],
+    "max_ngram": 4,
+    "heads": 4,
+    "head_dim": 32,
+    "table_rows": 32768,
+    "kernel": 4,
+    "seed": 0,
+    "som": [
+      {"order": 3, "coarsen": 2},
+      {"order": 4, "coarsen": 2}
+    ]
+  },
+  "loop": {
+    "core": [4, 9],
+    "passes": 2,
+    "inject": "add_norm"
+  }
+}

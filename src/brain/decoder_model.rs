@@ -24,6 +24,7 @@ use super::{
     ngrammer::{NgramConfig, NgramLayer, Som},
     engram::{EngramConfig, EngramLayer, EngramState},
     looped::{self, LoopConfig, LoopStep},
+    dca::{DcaConfig, DcaGrn, DcaStack},
     model::{GenerationResult, MLP, MLPConfig, RMSNorm, RMSNormConfig, Relu2Mlp, TEMPERATURE, TOP_K},
     samples::{Action, CardinalDir, TrainingStage},
     tokenizer::{BOS_TOKEN, EOS_TOKEN, PAD_TOKEN},
@@ -340,18 +341,22 @@ impl<B: FlashAttention> DecBlock<B> {
     /// block's attention JL map if it has one, plus the attention gate
     /// [batch, heads, seq, 1 or dim] when the block has one.
     fn qkv(&self, x: &Tensor<B, 3>, rope: &RopeTables<B>, maps: BlockMaps<B>) -> Qkv<B> {
-        let [batch, seq, width] = x.dims();
-        let hd = width / self.heads;
         let norm = self.attn_norm.forward(x.clone());
+        self.qkv_normed([norm.clone(), norm.clone(), norm], rope, maps)
+    }
+    /// `qkv` from separately normed query, key and value inputs (DCA); the gate reads the query's.
+    fn qkv_normed(&self, [nq, nk, nv]: [Tensor<B, 3>; 3], rope: &RopeTables<B>, maps: BlockMaps<B>) -> Qkv<B> {
+        let [batch, seq, width] = nq.dims();
+        let hd = width / self.heads;
         let split = |t: Tensor<B, 3>| t.reshape([batch, seq, self.heads, hd]).swap_dims(1, 2);
         let gate = maps.gate.map(|g| {
-            let logits = g.forward(norm.clone());
+            let logits = g.forward(nq.clone());
             let per_head = logits.dims()[2] / self.heads;
             burn::tensor::activation::sigmoid(logits.reshape([batch, seq, self.heads, per_head]).swap_dims(1, 2))
         });
-        let q = apply_rope(split(self.q.forward(norm.clone())), rope);
-        let k = apply_rope(split(self.k.forward(norm.clone())), rope);
-        let v = split(self.v.forward(norm));
+        let q = apply_rope(split(self.q.forward(nq)), rope);
+        let k = apply_rope(split(self.k.forward(nk)), rope);
+        let v = split(self.v.forward(nv));
         let (q, k, v) = match maps.attention {
             Some(p) => {
                 // Attention scales scores by 1/sqrt(dim); this restores 1/sqrt(head_dim),
@@ -367,12 +372,20 @@ impl<B: FlashAttention> DecBlock<B> {
     /// MLP (or `mlp` in its place). Returns the block output, MLP input and MLP output.
     fn finish(&self, x: Tensor<B, 3>, attn: Tensor<B, 4>, gate: Option<Tensor<B, 4>>, maps: BlockMaps<B>,
         mlp: Option<&WirMlp<B>>) -> (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 3>) {
+        let (x, _, mlp_in, mlp_out) = self.attend_mlp(x, attn, gate, maps, mlp);
+        (x + mlp_out.clone(), mlp_in, mlp_out)
+    }
+    /// x + the (gated) attention output, then the MLP's input and output. Returns
+    /// (x + attention, attention, MLP input, MLP output).
+    fn attend_mlp(&self, x: Tensor<B, 3>, attn: Tensor<B, 4>, gate: Option<Tensor<B, 4>>, maps: BlockMaps<B>,
+        mlp: Option<&WirMlp<B>>) -> (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 3>) {
         let [batch, heads, seq, dim] = attn.dims();
         let attn = match gate {
             Some(g) => attn * g,
             None => attn,
         };
-        let x = x + self.o.forward(attn.swap_dims(1, 2).reshape([batch, seq, heads * dim]));
+        let attn = self.o.forward(attn.swap_dims(1, 2).reshape([batch, seq, heads * dim]));
+        let x = x + attn.clone();
         let mut mlp_in = self.ffn_norm.forward(x.clone());
         if let Some(p) = maps.ffn {
             mlp_in = p.forward(mlp_in);
@@ -382,7 +395,21 @@ impl<B: FlashAttention> DecBlock<B> {
             (None, Some(m)) => m.forward(mlp_in.clone()),
             (None, None) => self.mlp.forward(mlp_in.clone()),
         };
-        (x + mlp_out.clone(), mlp_in, mlp_out)
+        (x, attn, mlp_in, mlp_out)
+    }
+    /// DCA block (dca.rs): attention reads the query, key and value mixes, the MLP's
+    /// residual base is the query mix, and the result is attention + MLP (the block's
+    /// new stack entry). `slot` = cached decoding.
+    fn forward_dca(&self, [xq, xk, xv]: [Tensor<B, 3>; 3], rope: &RopeTables<B>, maps: BlockMaps<B>,
+        slot: Option<&mut KvSlot<B>>) -> Tensor<B, 3> {
+        let normed = [self.attn_norm.forward(xq.clone()), self.attn_norm.forward(xk), self.attn_norm.forward(xv)];
+        let Qkv { q, k, v, gate } = self.qkv_normed(normed, rope, maps);
+        let attn = match slot {
+            Some(slot) => cached_attention(q, k, v, slot),
+            None => causal_flash_attention(q, k, v),
+        };
+        let (_, attn, _, mlp_out) = self.attend_mlp(xq, attn, gate, maps, None);
+        attn + mlp_out
     }
     fn forward_cached(&self, x: Tensor<B, 3>, rope: &RopeTables<B>, maps: BlockMaps<B>, slot: &mut KvSlot<B>) -> Tensor<B, 3> {
         let Qkv { q, k, v, gate } = self.qkv(&x, rope, maps);
@@ -482,9 +509,11 @@ pub struct YumonDecBrain<B: Backend> {
     /// `mlp` is then an unused width-1 placeholder. Last field, so older records load
     /// through the shorter layouts below.
     relu2_mlps: Vec<Relu2Mlp<B>>,
-    /// Engram layers (config.engram), in layer order. Last field, so older records
-    /// load as `Relu2DecBrain`.
+    /// Engram layers (config.engram), in layer order. Older records load as `Relu2DecBrain`.
     engram: Vec<EngramLayer<B>>,
+    /// DeepCrossAttention mixes (config.dca): q, k, v per loop step, then the final
+    /// one. Last field, so older records load as `EngramDecBrain`.
+    dca: Vec<DcaGrn<B>>,
 }
 
 /// Tied-head logits `x E^T`: x [batch, seq, d], table E [vocab, d].
@@ -496,6 +525,24 @@ pub(crate) fn tied_logits<B: Backend>(x: Tensor<B, 3>, table: Tensor<B, 2>) -> T
     let [vocab, _] = table.dims();
     let table_t = table.transpose().reshape([d * vocab]).reshape([d, vocab]);
     x.reshape([batch * seq, d]).matmul(table_t).reshape([batch, seq, vocab])
+}
+
+/// Record layout before DCA mixes (with Engram layers).
+#[derive(Module, Debug)]
+struct EngramDecBrain<B: Backend> {
+    config: Ignored<YumonDecBrainConfig>,
+    embedding: Embedding<B>,
+    blocks: Vec<DecBlock<B>>,
+    norm: RMSNorm<B>,
+    dropout: Dropout,
+    token_head: Linear<B>,
+    jl: Vec<JlProjection<B>>,
+    embed_in: Option<Linear<B>>,
+    head_down: Option<Linear<B>>,
+    ngram: Vec<NgramLayer<B>>,
+    attn_gates: Vec<Linear<B>>,
+    relu2_mlps: Vec<Relu2Mlp<B>>,
+    engram: Vec<EngramLayer<B>>,
 }
 
 /// Record layout before Engram layers (with squared-ReLU MLPs).
@@ -585,7 +632,8 @@ struct LegacyDecBrain<B: Backend> {
 
 /// Loads a record; the config picks the layout. A shorter layout also reads newer
 /// records whose trailing fields are empty (bincode ignores the trailing bytes), so
-/// the full layout is only needed with Engram layers, `Relu2DecBrain` with
+/// the full layout is only needed with DCA mixes, `EngramDecBrain` with Engram
+/// layers, `Relu2DecBrain` with
 /// squared-ReLU MLPs, `GatedDecBrain` with
 /// attention gates, `NgramDecBrain` with
 /// N-Grammer layers, `ProjDecBrain` with embedding projections, `JlDecBrain` with JL
@@ -594,8 +642,17 @@ struct LegacyDecBrain<B: Backend> {
 fn load_dec_record<B: Backend, R: Recorder<B>>(recorder: &R, args: R::LoadArgs,
     config: &YumonDecBrainConfig, device: &B::Device) -> Result<YumonDecBrainRecord<B>> {
     let err = |e| anyhow::anyhow!("load: {e:?}");
-    if config.engram.is_some() {
+    if config.dca.is_some() {
         return recorder.load(args, device).map_err(err);
+    }
+    if config.engram.is_some() {
+        let old = recorder.load::<EngramDecBrainRecord<B>>(args, device).map_err(err)?;
+        return Ok(YumonDecBrainRecord {
+            config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
+            dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: old.embed_in,
+            head_down: old.head_down, ngram: old.ngram, attn_gates: old.attn_gates, relu2_mlps: old.relu2_mlps,
+            engram: old.engram, dca: Vec::new(),
+        });
     }
     if !config.mlp_kind.is_swiglu() {
         let old = recorder.load::<Relu2DecBrainRecord<B>>(args, device).map_err(err)?;
@@ -603,7 +660,7 @@ fn load_dec_record<B: Backend, R: Recorder<B>>(recorder: &R, args: R::LoadArgs,
             config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
             dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: old.embed_in,
             head_down: old.head_down, ngram: old.ngram, attn_gates: old.attn_gates, relu2_mlps: old.relu2_mlps,
-            engram: Vec::new(),
+            engram: Vec::new(), dca: Vec::new(),
         });
     }
     if !config.gated_attention.is_none() {
@@ -611,7 +668,7 @@ fn load_dec_record<B: Backend, R: Recorder<B>>(recorder: &R, args: R::LoadArgs,
         return Ok(YumonDecBrainRecord {
             config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
             dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: old.embed_in,
-            head_down: old.head_down, ngram: old.ngram, attn_gates: old.attn_gates, relu2_mlps: Vec::new(), engram: Vec::new(),
+            head_down: old.head_down, ngram: old.ngram, attn_gates: old.attn_gates, relu2_mlps: Vec::new(), engram: Vec::new(), dca: Vec::new(),
         });
     }
     if config.active_ngram().is_some() {
@@ -619,7 +676,7 @@ fn load_dec_record<B: Backend, R: Recorder<B>>(recorder: &R, args: R::LoadArgs,
         return Ok(YumonDecBrainRecord {
             config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
             dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: old.embed_in,
-            head_down: old.head_down, ngram: old.ngram, attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(),
+            head_down: old.head_down, ngram: old.ngram, attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(), dca: Vec::new(),
         });
     }
     if config.embed_in_dims().is_some() || config.head_down_dims().is_some() {
@@ -627,20 +684,20 @@ fn load_dec_record<B: Backend, R: Recorder<B>>(recorder: &R, args: R::LoadArgs,
         return Ok(YumonDecBrainRecord {
             config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
             dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: old.embed_in,
-            head_down: old.head_down, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(),
+            head_down: old.head_down, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(), dca: Vec::new(),
         });
     }
     if config.active_jl().is_some() {
         let old = recorder.load::<JlDecBrainRecord<B>>(args, device).map_err(err)?;
         return Ok(YumonDecBrainRecord {
             config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
-            dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: None, head_down: None, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(),
+            dropout: old.dropout, token_head: old.token_head, jl: old.jl, embed_in: None, head_down: None, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(), dca: Vec::new(),
         });
     }
     let old = recorder.load::<LegacyDecBrainRecord<B>>(args, device).map_err(err)?;
     Ok(YumonDecBrainRecord {
         config: old.config, embedding: old.embedding, blocks: old.blocks, norm: old.norm,
-        dropout: old.dropout, token_head: old.token_head, jl: Vec::new(), embed_in: None, head_down: None, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(),
+        dropout: old.dropout, token_head: old.token_head, jl: Vec::new(), embed_in: None, head_down: None, ngram: Vec::new(), attn_gates: Vec::new(), relu2_mlps: Vec::new(), engram: Vec::new(), dca: Vec::new(),
     })
 }
 #[derive(Config, Debug)]
@@ -686,6 +743,9 @@ pub struct YumonDecBrainConfig {
     /// Looped core blocks (looped.rs, docs/LOOPED.md).
     #[config(default = "None")]
     pub looped: Option<LoopConfig>,
+    /// DeepCrossAttention (dca.rs, docs/DCA.md).
+    #[config(default = "None")]
+    pub dca: Option<DcaConfig>,
 }
 
 /// Widths of one block: residual, MLP hidden, per-head attention, MLP input.
@@ -788,6 +848,9 @@ impl YumonDecBrainConfig {
             }
         }
         self.validate_loop().expect("invalid loop config");
+        if let Some(d) = &self.dca {
+            d.validate(self.jl_from(JlSite::Residual).is_some(), self.looped.as_ref()).expect("invalid dca config");
+        }
         let linear = |from: usize, to: usize| LinearConfig::new(from, to).with_bias(false).init(device);
         let mut jl = Vec::new();
         if let Some(set) = self.active_jl() {
@@ -860,7 +923,18 @@ impl YumonDecBrainConfig {
                 let grid = self.ngram.as_ref().and_then(|n| n.grid());
                 (0..e.layers.len()).map(|i| EngramLayer::new(e, self.width_at(e.layers[i]), self.vocab_size, i, grid, device)).collect()
             }),
+            dca: self.dca_grns(device),
         }
+    }
+    /// The DCA mixes, created last so the other weights match the seed's plain model.
+    fn dca_grns<B: Backend>(&self, device: &B::Device) -> Vec<DcaGrn<B>> {
+        self.dca.as_ref().map_or_else(Vec::new, |d| {
+            (0..d.grns(self.loop_steps().len())).map(|_| DcaGrn::new(d, self.embed_dim, device)).collect()
+        })
+    }
+    /// Weights in the DCA mixes.
+    pub fn dca_param_count(&self) -> usize {
+        self.dca.as_ref().map_or(0, |d| d.param_count(self.loop_steps().len(), self.embed_dim))
     }
     /// Weights in block `w`'s MLP (with the width-1 placeholder for relu2).
     fn mlp_param_count(&self, w: &BlockWidths) -> usize {
@@ -894,7 +968,7 @@ impl YumonDecBrainConfig {
         let projections: usize = [self.embed_in_dims(), self.head_down_dims()].into_iter().flatten()
             .map(|(from, to)| from * to).sum();
         v * self.effective_token_embed_dim() + projections + blocks + out + head + self.jl_param_count() + self.ngram_param_count()
-            + self.gate_param_count() + self.engram_param_count()
+            + self.gate_param_count() + self.engram_param_count() + self.dca_param_count()
     }
     /// Weights in the Engram layers (tables, projections, norms, convs).
     pub fn engram_param_count(&self) -> usize {
@@ -928,6 +1002,7 @@ impl<B: FlashAttention> YumonDecBrain<B> {
     pub fn forward_probe(&self, tokens: Tensor<B, 2, Int>, mlps: &[Option<WirMlp<B>>])
         -> (Tensor<B, 3>, Vec<(Tensor<B, 3>, Tensor<B, 3>)>) {
         assert!(self.config.looped.is_none(), "forward_probe traces one application per block; this model is looped");
+        assert!(self.config.dca.is_none(), "forward_probe traces one residual stream; this model uses DCA");
         let [_, seq] = tokens.dims();
         let ropes = self.ropes(seq, &tokens.device());
         let mut x = self.embed(tokens.clone());
@@ -1009,20 +1084,8 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let [_, seq] = x_tokens.dims();
         assert!(seq > 0 && seq <= self.config.max_seq_len);
         let ropes = self.ropes(seq, &x_tokens.device());
-        let mut x = self.dropout.forward(self.embed(x_tokens.clone()));
-        let mut prelude = None;
-        let mut codes = None;
-        for step in self.config.loop_steps() {
-            let layer = step.layer;
-            if step.pass == 0 {
-                x = self.residual_jl(layer, x);
-                x = self.ngram_train(layer, x, None, &mut None, 1.0, &mut codes);
-                x = self.engram_train(layer, x, &x_tokens, &codes);
-            }
-            x = self.loop_entry(step, x, &mut prelude);
-            x = self.blocks[layer].forward(x, ropes.at(layer), self.block_maps(layer));
-        }
-        x = self.residual_jl(self.blocks.len(), x);
+        let x = self.dropout.forward(self.embed(x_tokens.clone()));
+        let x = self.trunk(x, &x_tokens, &ropes, &mut Pass::Full { mask: None, aux: &mut None, progress: 1.0 });
         self.rows_head(x, rows)
     }
     fn rows_head(&self, x: Tensor<B, 3>, rows: Tensor<B, 1, Int>) -> Tensor<B, 3> {
@@ -1105,22 +1168,8 @@ impl<B: FlashAttention> YumonDecBrain<B> {
             narrow: cache.next_narrow_rope(t),
             from: self.config.jl_from(JlSite::Residual).unwrap_or(usize::MAX),
         };
-        let mut x = self.embed(tokens.clone());
-        let mut prelude = None;
-        let mut codes = None;
-        for step in self.config.loop_steps() {
-            let layer = step.layer;
-            if step.pass == 0 {
-                x = self.residual_jl(layer, x);
-                x = self.ngram_cached(layer, x, cache, &mut codes);
-                x = self.engram_cached(layer, x, &tokens, &codes, cache);
-            }
-            x = self.loop_entry(step, x, &mut prelude);
-            x = self.blocks[layer].forward_cached(x, ropes.at(layer), self.block_maps(layer), cache.layer(step.slot));
-        }
-        x = self.residual_jl(self.blocks.len(), x);
-        cache.advance(t);
-        x
+        let x = self.embed(tokens.clone());
+        self.trunk(x, &tokens, &ropes, &mut Pass::Cached(cache))
     }
 
     /// The N-Grammer layer before block `layer`, over a whole sequence; adds its
@@ -1162,6 +1211,81 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let (x, state) = self.engram[i].forward(x, tokens.clone(), codes.clone(), slot.take());
         *slot = Some(state);
         x
+    }
+
+    /// Embeddings -> the residual stream before the final norm: every loop step's
+    /// residual JL map, N-Grammer and Engram layers (pass 0), loop injection and block,
+    /// with the stream either one sum or a DCA stack. `Pass::Cached` advances the cache.
+    fn trunk(&self, x: Tensor<B, 3>, tokens: &Tensor<B, 2, Int>, ropes: &Ropes<B>, pass: &mut Pass<'_, B>) -> Tensor<B, 3> {
+        let t = tokens.dims()[1];
+        let mut stream = match &self.config.dca {
+            Some(d) => Stream::Dca(DcaStack::new(x, d)),
+            None => Stream::Plain(x),
+        };
+        let mut prelude = None;
+        let mut codes = None;
+        for (i, step) in self.config.loop_steps().into_iter().enumerate() {
+            let layer = step.layer;
+            if step.pass == 0 {
+                if self.config.jl_from(JlSite::Residual) == Some(layer) {
+                    stream = stream.map(|x| self.residual_jl(layer, x));
+                }
+                if self.config.ngram_index(layer).is_some() {
+                    stream = stream.map(|x| match &mut *pass {
+                        Pass::Full { mask, aux, progress } => self.ngram_train(layer, x, mask.clone(), aux, *progress, &mut codes),
+                        Pass::Cached(cache) => self.ngram_cached(layer, x, cache, &mut codes),
+                    });
+                }
+                if self.config.engram_index(layer).is_some() {
+                    stream = stream.map(|x| match &mut *pass {
+                        Pass::Full { .. } => self.engram_train(layer, x, tokens, &codes),
+                        Pass::Cached(cache) => self.engram_cached(layer, x, tokens, &codes, cache),
+                    });
+                }
+            }
+            let (block, rope, maps) = (&self.blocks[layer], ropes.at(layer), self.block_maps(layer));
+            stream = match stream {
+                Stream::Plain(x) => {
+                    let x = self.loop_entry(step, x, &mut prelude);
+                    Stream::Plain(match &mut *pass {
+                        Pass::Full { .. } => block.forward(x, rope, maps),
+                        Pass::Cached(cache) => block.forward_cached(x, rope, maps, cache.layer(step.slot)),
+                    })
+                }
+                Stream::Dca(mut stack) => {
+                    if self.config.looped.as_ref().is_some_and(|c| c.core[0] == layer && step.pass == 0) {
+                        stack.pin_prelude();
+                    }
+                    let (g, g_hat) = stack.stacked();
+                    let mix = |j: usize| self.dca[3 * i + j].mix(g.clone(), g_hat.clone());
+                    let inputs = [mix(0), mix(1), mix(2)];
+                    stack.push(match &mut *pass {
+                        Pass::Full { .. } => block.forward_dca(inputs, rope, maps, None),
+                        Pass::Cached(cache) => block.forward_dca(inputs, rope, maps, Some(cache.layer(step.slot))),
+                    });
+                    Stream::Dca(stack)
+                }
+            };
+        }
+        let x = match stream {
+            Stream::Plain(x) => self.residual_jl(self.blocks.len(), x),
+            Stream::Dca(stack) => {
+                let (g, g_hat) = stack.stacked();
+                self.dca.last().expect("dca mixes").mix(g, g_hat)
+            }
+        };
+        if let Pass::Cached(cache) = pass { cache.advance(t); }
+        x
+    }
+
+    /// Adds fresh DCA mixes to a model trained without them (b = 1, w ~ 0: it starts as
+    /// the plain residual stream, up to the tiny w). Retrofits a base checkpoint.
+    pub fn with_dca(mut self, dca: DcaConfig, device: &B::Device) -> Self {
+        assert!(self.config.dca.is_none(), "model already has DCA mixes");
+        dca.validate(self.config.jl_from(JlSite::Residual).is_some(), self.config.looped.as_ref()).expect("invalid dca config");
+        self.config.0.dca = Some(dca);
+        self.dca = self.config.0.dca_grns(device);
+        self
     }
 
     /// At the first core block: keeps the prelude output on pass 0, injects it on later passes.
@@ -1225,23 +1349,11 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let [_, seq] = tokens.dims();
         assert!(seq > 0 && seq <= self.config.max_seq_len);
         let ropes = self.ropes(seq, &tokens.device());
-        let mut x = self.dropout.forward(self.embed(tokens.clone()));
-        let ngram_mask = self.config.active_ngram()
+        let x = self.dropout.forward(self.embed(tokens.clone()));
+        let mask = self.config.active_ngram()
             .map(|_| tokens.clone().not_equal_elem(PAD_TOKEN as i32).float());
         let mut aux = None;
-        let mut prelude = None;
-        let mut codes = None;
-        for step in self.config.loop_steps() {
-            let layer = step.layer;
-            if step.pass == 0 {
-                x = self.residual_jl(layer, x);
-                x = self.ngram_train(layer, x, ngram_mask.clone(), &mut aux, progress, &mut codes);
-                x = self.engram_train(layer, x, &tokens, &codes);
-            }
-            x = self.loop_entry(step, x, &mut prelude);
-            x = self.blocks[layer].forward(x, ropes.at(layer), self.block_maps(layer));
-        }
-        x = self.residual_jl(self.blocks.len(), x);
+        let x = self.trunk(x, &tokens, &ropes, &mut Pass::Full { mask, aux: &mut aux, progress });
         (self.head(x), aux.unwrap_or_else(|| Tensor::zeros([1], &device)))
     }
 
@@ -1254,21 +1366,8 @@ impl<B: FlashAttention> YumonDecBrain<B> {
             narrow: cache.next_narrow_rope(t),
             from: self.config.jl_from(JlSite::Residual).unwrap_or(usize::MAX),
         };
-        let mut x = self.embed(tokens.clone());
-        let mut prelude = None;
-        let mut codes = None;
-        for step in self.config.loop_steps() {
-            let layer = step.layer;
-            if step.pass == 0 {
-                x = self.residual_jl(layer, x);
-                x = self.ngram_cached(layer, x, cache, &mut codes);
-                x = self.engram_cached(layer, x, &tokens, &codes, cache);
-            }
-            x = self.loop_entry(step, x, &mut prelude);
-            x = self.blocks[layer].forward_cached(x, ropes.at(layer), self.block_maps(layer), cache.layer(step.slot));
-        }
-        x = self.residual_jl(self.blocks.len(), x);
-        cache.advance(t);
+        let x = self.embed(tokens.clone());
+        let x = self.trunk(x, &tokens, &ropes, &mut Pass::Cached(cache));
         self.head(x)
     }
 
@@ -1393,6 +1492,8 @@ pub struct DecMetadata {
     pub engram: Option<EngramConfig>,
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub looped: Option<LoopConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dca: Option<DcaConfig>,
 }
 impl DecMetadata {
     pub fn config(&self) -> YumonDecBrainConfig {
@@ -1414,6 +1515,33 @@ impl DecMetadata {
             mlp_kind: self.mlp_kind,
             engram: self.engram.clone(),
             looped: self.looped.clone(),
+            dca: self.dca.clone(),
+        }
+    }
+}
+
+/// How `trunk` runs: over whole sequences (training and eval; the N-Grammer adds its
+/// centroid loss to `aux`, `progress` sets the SOM radius) or cached decoding.
+enum Pass<'a, B: Backend> {
+    Full { mask: Option<Tensor<B, 2>>, aux: &'a mut Option<Tensor<B, 1>>, progress: f64 },
+    Cached(&'a mut KvCache<B>),
+}
+
+/// The residual stream: one sum, or DCA's stack of entries.
+enum Stream<B: Backend> {
+    Plain(Tensor<B, 3>),
+    Dca(DcaStack<B>),
+}
+impl<B: Backend> Stream<B> {
+    /// Runs a layer that sits before a block on the plain stream (a DCA stack's sum).
+    fn map(self, f: impl FnOnce(Tensor<B, 3>) -> Tensor<B, 3>) -> Self {
+        match self {
+            Stream::Plain(x) => Stream::Plain(f(x)),
+            Stream::Dca(mut stack) => {
+                let next = f(stack.sum());
+                stack.update(next);
+                Stream::Dca(stack)
+            }
         }
     }
 }
@@ -1936,6 +2064,7 @@ mod tests {
             mlp_kind: MlpKind::Swiglu,
             engram: None,
             looped: None,
+            dca: None,
         };
         model.save(path.to_str().unwrap(), &tokenizer, &meta).unwrap();
         let (restored, tok, restored_config) =
@@ -2235,6 +2364,78 @@ mod tests {
             let restored: YumonDecBrain<Inner> = config.init(&device).load_record(record);
             assert_close(values(restored.forward(tensor(&ids))), full, 1e-6, &format!("engram roundtrip {what}"));
         }
+    }
+
+    /// DCA with zero scores is the plain residual model (looped, prelude entry at b = 0,
+    /// N-Grammer and Engram before blocks, gates, tied factorized head); with perturbed
+    /// mixes it differs, cached decoding matches the full forward, the record round-trips,
+    /// the parameter count matches, and b and w get gradients. Metadata keeps `dca`.
+    #[test]
+    fn dca_parity_cache_record_and_grads() {
+        let device = Default::default();
+        let ids: Vec<i32> = (0..14).map(|i| 4 + (i * 7) % 28).collect();
+        let tensor = |ids: &[i32]| Tensor::<Inner, 2, Int>::from_ints(TensorData::new(ids.to_vec(), [1, ids.len()]), &device);
+        let small_engram = || { let mut e = EngramConfig::parse("3x2x4@1").unwrap().unwrap(); e.table_rows = 37; e.kernel = 3; e };
+        let base = || tiny_config().with_max_seq_len(16).with_n_layers(5);
+        let configs = vec![
+            (base(), "2"),
+            (base().with_looped(LoopConfig::parse("3x1-3:none").unwrap()), "2+prelude"),
+            (base().with_ngram(NgramConfig::parse("8x2@0").unwrap()).with_engram(Some(small_engram()))
+                .with_gated_attention(AttnGate::Elementwise).with_mlp_kind(MlpKind::Relu2)
+                .with_tie_embeddings(true).with_token_embed_dim(Some(24))
+                .with_looped(LoopConfig::parse("2x1-3:none").unwrap()), "1+prelude+raw"),
+        ];
+        let recorder = BinBytesRecorder::<FullPrecisionSettings>::default();
+        for (config, spec) in configs {
+            let dca = DcaConfig::parse(spec).unwrap().unwrap();
+            let mut plain: YumonDecBrain<Inner> = config.init(&device);
+            for (i, layer) in plain.engram.iter_mut().enumerate() { layer.randomize_value(30 + i as u64); }
+            let full_plain = values(plain.forward(tensor(&ids)));
+
+            let mut model = plain.clone().with_dca(dca.clone(), &device);
+            let with = model.config.0.clone();
+            assert_eq!(model.dca.len(), 3 * with.loop_steps().len() + 1, "{spec}");
+            assert_eq!(model.num_params(), with.param_count(), "{spec}: param count");
+            let mut zeroed = model.clone();
+            zeroed.dca.iter_mut().for_each(|g| g.zero_score());
+            assert_close(values(zeroed.forward(tensor(&ids))), full_plain.clone(), 1e-5, &format!("{spec}: zero-score DCA = plain"));
+            assert_close(values(model.forward(tensor(&ids))), full_plain.clone(), 1e-2, &format!("{spec}: fresh DCA ~ plain"));
+
+            model.dca.iter_mut().for_each(|g| g.perturb(0.3));
+            let full = values(model.forward(tensor(&ids)));
+            assert!(full.iter().zip(&full_plain).any(|(a, b)| (a - b).abs() > 1e-3), "{spec}: perturbed mixes have no effect");
+            let mut cache = model.new_kv_cache(&device);
+            let mut cached = Vec::new();
+            let mut start = 0;
+            for n in [4, 1, 1, 3, 1, 2, 2] {
+                cached.extend(values(model.forward_cached(tensor(&ids[start..start + n]), &mut cache)));
+                start += n;
+            }
+            assert_close(cached, full.clone(), 1e-4, &format!("{spec}: cached logits"));
+
+            let bytes = recorder.record(model.clone().into_record(), ()).unwrap();
+            let record = load_dec_record(&recorder, bytes, &with, &device).unwrap();
+            let restored: YumonDecBrain<Inner> = with.init(&device).load_record(record);
+            assert_close(values(restored.forward(tensor(&ids))), full, 1e-6, &format!("{spec}: record roundtrip"));
+        }
+
+        let config = base().with_dca(DcaConfig::parse("2").ok().flatten());
+        let model: YumonDecBrain<Balanced> = config.init(&device);
+        let logits = model.forward(Tensor::from_ints([[1, 4, 5, 6, 7, 8]], &device));
+        let grads = logits.powf_scalar(2.0).mean().backward();
+        for g in &model.dca {
+            assert!(g.b.grad(&grads).is_some() && g.w.grad(&grads).is_some(), "every mix gets a gradient");
+        }
+        assert!(std::panic::catch_unwind(|| base().with_looped(LoopConfig::parse("2x1-2").unwrap())
+            .with_dca(DcaConfig::parse("2").ok().flatten()).init::<Inner>(&Default::default())).is_err(), "dca with loop injection");
+
+        let mut meta: serde_json::Value = serde_json::from_str(r#"{"dropout_rate":0.0,"vocab_size":32,"epochs_trained":0,
+            "final_loss":0.0,"batch_size":1,"training_stage":"Language","embed_dim":16,"hidden_units":256,"n_layers":5,
+            "attn_heads":2,"ff_dim":32,"max_seq_len":16}"#).unwrap();
+        meta["dca"] = serde_json::json!({ "k": 2 });
+        let meta: DecMetadata = serde_json::from_value(meta).unwrap();
+        assert_eq!(meta.config().dca, DcaConfig::parse("2").unwrap());
+        assert!(serde_json::to_string(&meta).unwrap().contains(r#""dca":{"k":2,"prelude":false,"score_norm":true}"#));
     }
 
     /// One pass is the plain model; a whole-stack loop with no injection is the plain
