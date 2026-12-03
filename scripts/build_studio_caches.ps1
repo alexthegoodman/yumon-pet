@@ -16,13 +16,14 @@ node scripts/gherkin/ml_arch.mjs --out training-cache/gherkin-ml-arch --count $C
 node scripts/gherkin/short_article.mjs --out training-cache/gherkin-article --count $Count --context 512
 node scripts/gherkin/motion_video.mjs --out training-cache/gherkin-motion --count $Count --context 512
 # 3D assets are a 1024-context fine-tune: procedural recipes plus the ThreeJS-3D-GLB-Assets import
-# (threejs_fetch.mjs -> threejs_extract.mjs -> asset_3d_import.mjs) when it has been built.
-$threejs = "training-cache/gherkin-3d-threejs/units.jsonl"
+# (threejs_fetch.mjs -> threejs_extract.mjs -> asset_3d_import.mjs --out training-cache/gherkin-3d-v3-threejs)
+# when it has been built. Grammar v3 (asset_3d_ir.mjs); the v2 sets stay in gherkin-3d*.
+$threejs = "training-cache/gherkin-3d-v3-threejs/units.jsonl"
 if (Test-Path $threejs) {
-  node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d --count $Count --context 1024 --import $threejs
+  node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d-v3 --count $Count --context 1024 --import $threejs
 } else {
-  Write-Host "No $threejs (run asset_3d_import.mjs); gherkin-3d is procedural only."
-  node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d --count $Count --context 1024
+  Write-Host "No $threejs (run asset_3d_import.mjs); gherkin-3d-v3 is procedural only."
+  node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d-v3 --count $Count --context 1024
 }
 
 Write-Host "=== 2. Generating Non-Gherkin & Router datasets ($Count per domain) ==="
@@ -40,13 +41,13 @@ Write-Host "=== 3. Packing samples.bin caches ==="
 $dirs = @(
   "gherkin-crud-api", "gherkin-ui-logic", "gherkin-game",
   "gherkin-idea", "gherkin-ml-arch", "gherkin-article",
-  "gherkin-motion", "gherkin-3d",
+  "gherkin-motion", "gherkin-3d-v3",
   "ng-router", "ng-summarizer", "ng-extractor", "ng-categorizer"
 )
 
 foreach ($d in $dirs) {
   Write-Host "Packing training-cache/$d/samples.bin..."
-  $len = if ($d -eq "gherkin-3d") { 1024 } else { 512 }
+  $len = if ($d -eq "gherkin-3d-v3") { 1024 } else { 512 }
   cargo run --release --bin cache_samples -- --files "training-cache/$d/units.jsonl" --kind pseudo-code --output "training-cache/$d/samples.bin" --max-seq-len $len --force
 }
 

@@ -1,14 +1,16 @@
-// Procedural 3D Asset Gherkin IR (grammar v2, see asset_3d_ir.mjs): every asset is built by its own
+// Procedural 3D Asset Gherkin IR (grammar v3, see asset_3d_ir.mjs): every asset is built by its own
 // recipe (a chair is a seat, four legs and a back), with proportions, optional parts, primitive
 // choices and materials varied per sample. Positions are computed, so parts touch where they
 // should and the Background's size is the measured bounding box of the parts.
 //
-//   node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d --count 10000 --context 1024
-//   node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d-test --count 400 --themes test --seed 7 --context 1024
-//   ... --import training-cache/gherkin-3d-threejs/units.jsonl   (adds asset_3d_import.mjs output)
-import { pick, chance, rand, int, cap, an, runGherkinGenerator } from "./lib.mjs";
+//   node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d-v3 --count 10000 --context 1024
+//   node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d-v3-test --count 400 --themes test --seed 7 --context 1024
+//   ... --import training-cache/gherkin-3d-v3-threejs/units.jsonl   (adds asset_3d_import.mjs output)
+//   ... --grid int   (whole units instead of the single-token grid; asset_3d_ir.mjs GRIDS)
+import { pick, chance, rand, int, cap, an, parseArgs, runGherkinGenerator } from "./lib.mjs";
 import { STEPS, LIGHTS, featureOf, mountAt } from "./asset_3d_ir.mjs";
 
+const GRID = parseArgs().grid ?? "token";
 const r2 = (v) => Math.round(v * 100) / 100;
 /** Uniform in [lo, hi], snapped to `st`. */
 const u = (lo, hi, st = 0.05) => r2(Math.round((lo + rand() * (hi - lo)) / st) * st);
@@ -502,9 +504,9 @@ const KINDS = ["furniture", "prop", "vehicle", "instrument"];
 const clean = (p) => Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined));
 
 await runGherkinGenerator({
-  title: "Procedural 3D Asset Gherkin IR (v2)",
+  title: "Procedural 3D Asset Gherkin IR (v3)",
   repo: "procedural-3d",
-  defaultOut: "training-cache/gherkin-3d",
+  defaultOut: "training-cache/gherkin-3d-v3",
   steps: STEPS,
   kinds: KINDS,
   pools: POOLS,
@@ -524,6 +526,7 @@ await runGherkinGenerator({
         light: chance(0.75) ? pick(LIGHTS) : undefined,
         parts: parts.map(clean),
         pitch: chance(0.95),
+        grid: GRID,
       }),
     };
   },

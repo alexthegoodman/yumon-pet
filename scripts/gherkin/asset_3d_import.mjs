@@ -1,4 +1,4 @@
-// ccore/ThreeJS-3D-GLB-Assets -> asset_3d Gherkin (grammar v2, asset_3d_ir.mjs). Reads the meshes
+// ccore/ThreeJS-3D-GLB-Assets -> asset_3d Gherkin (grammar v3, asset_3d_ir.mjs). Reads the meshes
 // threejs_extract.mjs recorded from each asset page's GLB export and writes them as parts:
 //   - primitive from the geometry type; size and center from its bounding box (so geometry.translate/
 //     scale in helpers are honored); cylinders/cones/capsules/tori built along another axis get the
@@ -8,11 +8,12 @@
 //     + nearest named colour; the six heaviest pairs become the Background's slots;
 //   - grounded, centered, scaled so the longest side is 1..5 units; equal copies collapse into
 //     "repeat it N times around the center", "mirror it across x/z" and "repeat ... along";
+//   - parts touching an earlier part are mounted on it (featureOf/autoMount), all in grid units;
 //   - the smallest parts are dropped until the text fits the context.
 // train-split rows -> <out>, validation rows -> <out>-test (held out for evaluation).
 //
-//   node scripts/gherkin/asset_3d_import.mjs [--data data/threejs-glb-assets] [--out training-cache/gherkin-3d-threejs] [--context 1024]
-//   node scripts/gherkin/asset_3d.mjs ... --import training-cache/gherkin-3d-threejs/units.jsonl
+//   node scripts/gherkin/asset_3d_import.mjs [--data data/threejs-glb-assets] [--out training-cache/gherkin-3d-v3-threejs] [--context 1024] [--grid token|int]
+//   node scripts/gherkin/asset_3d.mjs ... --import training-cache/gherkin-3d-v3-threejs/units.jsonl
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs, loadTokenCounter, an, cap } from "./lib.mjs";
@@ -21,10 +22,11 @@ import { writeGrammar } from "./grammar.mjs";
 
 const args = parseArgs();
 const DATA = args.data ?? "data/threejs-glb-assets";
-const OUT = args.out ?? "training-cache/gherkin-3d-threejs";
+const OUT = args.out ?? "training-cache/gherkin-3d-v3-threejs";
 const CONTEXT = Number(args.context ?? 1024);
 const MIN_PARTS = Number(args["min-parts"] ?? 3);
 const LIMIT = Number(args.limit ?? Infinity);
+const GRID = args.grid ?? "token";
 const count = await loadTokenCounter(args.tokenizer, args.hyperfield);
 const budget = CONTEXT - 2;
 
@@ -337,7 +339,7 @@ function convert(rec) {
   const write = (ps) => {
     const clean = ps.map(({ name, prim, size, at, turns, taper, mirror, radial, linear, slot }) =>
       Object.fromEntries(Object.entries({ name, prim, size, at, turn: turns.length ? turns : undefined, taper, mirror, radial, linear, slot }).filter(([, v]) => v !== undefined)));
-    const ft = featureOf({ name: cap(title.toLowerCase()), kind, thing: an(title.toLowerCase()), materials: used(ps), light: undefined, parts: clean });
+    const ft = featureOf({ name: cap(title.toLowerCase()), kind, thing: an(title.toLowerCase()), materials: used(ps), light: undefined, parts: clean, grid: GRID });
     return renderText(ft);
   };
   // Fit the context, greedily: each pick is the part showing the most that the picks so far do not
