@@ -1,0 +1,79 @@
+{
+  "architecture": "decoder-only",
+  "source": "../rust-code",
+  "cache": "training-cache/gherkin-3d-v3-threejs/samples.bin",
+  "tokenizer": "yumon_bpe",
+  "init_checkpoint": "checkpoints/yumon-shinebird-maxfly-w384-grown",
+  "max_seq_len": 1024,
+  "exclude_dirs": [
+    ".git",
+    "target",
+    "node_modules"
+  ],
+  "seed": 4815162342,
+  "vocab_size": 8192,
+  "token_embed_dim": 256,
+  "embed_dim": 384,
+  "n_layers": 8,
+  "attn_heads": 24,
+  "mlp_kind": "relu2",
+  "ff_dim": 1536,
+  "batch_size": 4,
+  "epochs": 5,
+  "first_lr": 0.0001,
+  "last_lr": 0.00001,
+  "validation_fraction": 0.01,
+  "heatmap_every": 250,
+  "out_dir": "checkpoints/yumon-studio-asset-3d-shinebird-w384",
+  "tie_embeddings": true,
+  "eval_stage": "gherkin-proc",
+  "ngram": {
+    "layers": [
+      0
+    ],
+    "num_clusters": 64,
+    "heads": 8,
+    "loss_weight": 0.25,
+    "seed": 1,
+    "torus": [
+      16,
+      4
+    ],
+    "sigma": [
+      4,
+      0.5
+    ],
+    "sigma_until": 0.25
+  },
+  "gated_attention": "elementwise",
+  "engram": {
+    "layers": [
+      1,
+      5
+    ],
+    "max_ngram": 4,
+    "heads": 3,
+    "head_dim": 16,
+    "table_rows": 8192,
+    "kernel": 4,
+    "seed": 0,
+    "som": [
+      {
+        "order": 3,
+        "coarsen": 2
+      },
+      {
+        "order": 4,
+        "coarsen": 2
+      }
+    ]
+  },
+  "loop": {
+    "core": [
+      2,
+      4
+    ],
+    "passes": 3,
+    "inject": "add_norm"
+  }
+}

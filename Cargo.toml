@@ -106,6 +106,10 @@ name = "import_torch_dec"
 path = "src/bin/import_torch_dec.rs"
 
 [[bin]]
+name = "grow_dec"
+path = "src/bin/grow_dec.rs"
+
+[[bin]]
 name = "pseudo_preview"
 path = "src/bin/pseudo_preview.rs"
 

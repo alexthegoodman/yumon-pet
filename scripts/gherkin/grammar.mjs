@@ -17,16 +17,38 @@ import { pathToFileURL } from "node:url";
 
 export const GRAMMAR_FORMAT = 1;
 const KEYWORD = /^(Given|When|Then|And|But) /;
+/** A slot with at most this many distinct values in the data is closed: grammar.json lists them. */
+export const CLOSED_SLOT_MAX = 256;
 
 function compile(templates) {
   return Object.entries(templates).map(([key, template]) => {
+    const slots = [];
     const src = template
       .split(/(\{\w+\})/)
-      .map((part) => (/^\{\w+\}$/.test(part) ? ".+?" : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
+      .map((part) => (/^\{\w+\}$/.test(part) ? (slots.push(part.slice(1, -1)), "(.+?)") : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
       .join("");
     // Literal text first, so a bare "{pitch}" only takes what nothing else does.
-    return { key, re: new RegExp(`^${src}$`), weight: template.replace(/\{\w+\}/g, "").length };
+    return { key, slots, re: new RegExp(`^${src}$`), weight: template.replace(/\{\w+\}/g, "").length };
   }).sort((a, b) => b.weight - a.weight);
+}
+
+/**
+ * What each template's slots held in the data, lowercase: { key: { slot: { values } } } when a slot
+ * had at most CLOSED_SLOT_MAX distinct values (sorted by use), else { words, chars } = its longest
+ * value in words and every character its values used. Constrained decoding uses it to keep a slot from running on (yumon-search
+ * server/yumon/constrain.ts). Not part of sha256: it describes the data, not the templates.
+ */
+function slotTable(seen) {
+  const out = {};
+  for (const [key, slots] of Object.entries(seen)) {
+    out[key] = {};
+    for (const [slot, counts] of Object.entries(slots)) {
+      out[key][slot] = counts.size <= CLOSED_SLOT_MAX
+        ? { values: [...counts].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([v]) => v) }
+        : { words: Math.max(...[...counts.keys()].map((v) => v.split(/\s+/).length)), chars: [...new Set([...counts.keys()].join(""))].sort().join("") };
+    }
+  }
+  return out;
 }
 
 // Key prefixes by line kind: h.* headers (Feature, story/pitch, Background:), t.* scenario titles,
@@ -36,13 +58,23 @@ const STEP_PREFIX = { Given: "g.", When: "w.", Then: "t_." };
 /**
  * Lines of the units that no template matches (first `limit` of them) and the line count. A line
  * only counts as matched by a template of its own kind, and h.* only inside the feature header,
- * so a catch-all like "{pitch}" cannot cover the rest of the file.
+ * so a catch-all like "{pitch}" cannot cover the rest of the file. `slots` = slotTable of the
+ * matched lines.
  */
 export function coverage(units, templates, limit = 10) {
   const compiled = compile(templates);
   const missed = [];
   let lines = 0;
   let unmatched = 0;
+  const seen = {};
+  const record = (t, line) => {
+    const m = t.re.exec(line);
+    t.slots.forEach((slot, i) => {
+      const counts = ((seen[t.key] ??= {})[slot] ??= new Map());
+      const v = m[i + 1].toLowerCase();
+      counts.set(v, (counts.get(v) ?? 0) + 1);
+    });
+  };
   for (const u of units) {
     let inHeader = true;
     let keyword = "";
@@ -55,6 +87,7 @@ export function coverage(units, templates, limit = 10) {
       const header = inHeader && compiled.find((t) => t.key.startsWith("h.") && t.re.test(trimmed));
       if (header) {
         lines++;
+        record(header, trimmed);
         if (header.key === "h.background") inHeader = false;
         continue;
       }
@@ -69,12 +102,15 @@ export function coverage(units, templates, limit = 10) {
       };
       const hit = compiled.find((t) => ok(t.key) && t.re.test(line));
       if (!kw && hit && (hit.key === "h.background" || hit.key.startsWith("t."))) inHeader = false;
-      if (hit) continue;
+      if (hit) {
+        record(hit, line);
+        continue;
+      }
       unmatched++;
       if (missed.length < limit) missed.push({ file: u.file, line });
     }
   }
-  return { lines, unmatched, missed };
+  return { lines, unmatched, missed, slots: slotTable(seen) };
 }
 
 /**
@@ -105,6 +141,7 @@ export function writeGrammar(out, { generator, steps, usage, units, singular }) 
     lines: cov.lines,
     ...body,
     usage: Object.fromEntries(keys.map((k) => [k, usage?.[k] ?? null])),
+    slots: cov.slots,
   };
   fs.writeFileSync(path.join(out, "grammar.json"), JSON.stringify(grammar, null, 2) + "\n");
   console.log(`grammar.json: ${Object.keys(templates).length} templates, ${cov.lines} lines covered, sha256 ${sha256.slice(0, 12)}`);

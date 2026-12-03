@@ -26,6 +26,10 @@ if (Test-Path $threejs) {
   node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d-v3 --count $Count --context 1024
 }
 
+# 3D planner: gherkin-3d-v3 cut to header + scenario titles (plan.mjs; needs the v3 -test sets,
+# also writes gherkin-3d-plan-test and configs/studio/plan-eval/asset_3d.json).
+node scripts/gherkin/plan.mjs --domain asset_3d
+
 Write-Host "=== 2. Generating Non-Gherkin & Router datasets ($Count per domain) ==="
 node scripts/non_gherkin/generate.mjs --task router --out training-cache/ng-router --count $Count --context 512
 node scripts/non_gherkin/generate.mjs --task summarizer --out training-cache/ng-summarizer --count $Count --context 512
@@ -41,7 +45,7 @@ Write-Host "=== 3. Packing samples.bin caches ==="
 $dirs = @(
   "gherkin-crud-api", "gherkin-ui-logic", "gherkin-game",
   "gherkin-idea", "gherkin-ml-arch", "gherkin-article",
-  "gherkin-motion", "gherkin-3d-v3",
+  "gherkin-motion", "gherkin-3d-v3", "gherkin-3d-plan",
   "ng-router", "ng-summarizer", "ng-extractor", "ng-categorizer"
 )
 

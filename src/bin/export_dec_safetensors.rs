@@ -226,7 +226,7 @@ fn main() -> Result<()> {
     // Raw-continuation runs (Gherkin, pseudo-code): the run's own eval prompts as BOS + text,
     // no human prefix or separator, the way train_code previews them.
     let raw_stage = code.as_ref().and_then(|c| c.eval_stage.as_deref()).map(str::to_lowercase)
-        .filter(|s| matches!(s.as_str(), "pseudo" | "pseudo-code" | "pseudo_code" | "gherkin" | "gherkin-proc" | "gherkin_proc" | "gherkin-game" | "gherkin_game" | "code" | "raw_code" | "raw-code"));
+        .filter(|s| matches!(s.as_str(), "pseudo" | "pseudo-code" | "pseudo_code" | "gherkin" | "gherkin-proc" | "gherkin_proc" | "gherkin-game" | "gherkin_game" | "code" | "raw_code" | "raw-code") || s.starts_with("gherkin-plan") || s.starts_with("gherkin_plan"));
     let mut reference = json!({"backend": "burn wgpu f32", "cases": cases});
     if let (Some(stage), Some(code)) = (&raw_stage, &code) {
         let mut raw_cases = Vec::new();

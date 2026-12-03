@@ -465,3 +465,29 @@ tokens ─► Embedding 8,192 × 128
 ```
 
 It's a funnel: six full-width blocks, a learned squeeze, then six half-width blocks.
+
+### Quantize and Deploy
+
+Here they are, run from D:\projects\common:
+
+```
+# 1. Export (in yumon-pet). Point it at the run subfolder that holds model.bin
+cd yumon-pet
+cargo run --release --bin export_dec_safetensors -- checkpoints/<out_dir>/<run subfolder>/ ../hyperfield/public/models/<model name>
+
+# 2. Quantize (in hyperfield). Writes model-int8 and model-int4 next to model.safetensors
+cd ../hyperfield
+node scripts/quantize-yumon.mjs public/models/<model name>
+
+# 3. Link (in yumon-search). Copies it to models/<model name>-int8/
+cd ../yumon-search
+node scripts/link-yumon.mjs ../hyperfield/public/models/<model name>
+```
+
+For the Studio specialists, <model name> is the slot name the server loads, for example yumon-studio-asset-3d.
+
+npm run link:studio in yumon-search links every yumon-studio-* model plus yumon-gherkin-game-maxfly in one go.
+
+Things to know:
+- Export: it overwrites the target folder's files. If you want to keep the current export, move that folder somewhere else first, as I did with models-archive/.
+- Restart: restart the yumon-search server afterwards so it loads the new weights.

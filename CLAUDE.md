@@ -581,3 +581,9 @@ TEST nouns), `gherkin-mixed` (old proc-512 + game). Configs `yumon-gherkin-game-
 `yumon-gherkin-mixed-maxfly.json` (control), init the 512 maxfly; `eval_stage: "gherkin-game"`. `export_dec_safetensors
 --eval-cache <samples.bin>` scores a whole cache (same test set for every checkpoint). Both configs pass --check; not trained.
 Indie Machine compiles every generated feature (lib/gherkin-game).
+
+Decoder growth (2026-12-03): see docs/GROW.md. `grow_dec` (src/brain/grow.rs) copies a decoder into a wider
+(more heads, same head width) / wider-MLP / deeper (`--new-blocks`, identity) shape that starts with the
+base's logits; target shape from a fine-tune config, parity gate on mean loss. relu2 only, no JL. Asset 3D
+v3 configs `yumon-studio-asset-3d-v3-w192.json` (12.94M) and `-w384.json` (25.78M) start from
+`checkpoints/yumon-gherkin-proc-512-maxfly-w192` / `-w384`; both pass --check, not trained.

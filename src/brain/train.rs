@@ -358,6 +358,89 @@ pub fn gherkin_game_eval_prompts() -> Vec<String> {
     ]
 }
 
+/// One planner eval case (scripts/gherkin/plan.mjs writes configs/studio/plan-eval/<specialist>.json
+/// from held-out features): the header prompt, the source's titles and every title that header has
+/// anywhere in the held-out set. `source` is "<test cache>/<file>".
+#[derive(serde::Deserialize)]
+struct PlanEvalCase {
+    source:   String,
+    prompt:   String,
+    expected: Vec<String>,
+    allowed:  Vec<String>,
+}
+
+/// The planner cases of this run, set when its eval prompts are resolved.
+static PLAN_EVAL: std::sync::OnceLock<Vec<PlanEvalCase>> = std::sync::OnceLock::new();
+
+/// Planner prompts (stage gherkin-plan-<specialist>, e.g. gherkin-plan-asset_3d): held-out feature
+/// headers from configs/studio/plan-eval/<specialist>.json (read from the working directory at run
+/// start); the model writes their scenario titles. Scored by `plan_score`.
+pub fn gherkin_plan_eval_prompts(specialist: &str) -> Vec<String> {
+    let path = format!("configs/studio/plan-eval/{specialist}.json");
+    let cases: Vec<PlanEvalCase> = std::fs::read_to_string(&path).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| panic!("cannot read {path} (node scripts/gherkin/plan.mjs --domain {specialist})"));
+    let prompts = cases.iter().map(|c| c.prompt.clone()).collect();
+    let _ = PLAN_EVAL.set(cases);
+    prompts
+}
+
+/// One-line planner score for an eval snapshot, or None when these are not the planner prompts.
+/// recall = the source's titles the plan wrote; valid = written titles that header allows;
+/// well-formed = only `Scenario:` lines after the first one, at least one, no repeats; count err =
+/// |titles written - source's titles|. Recall is also given per test cache.
+pub fn plan_score(entries: &[EvalLogEntry]) -> Option<String> {
+    use std::collections::HashSet;
+    let cases = PLAN_EVAL.get()?;
+    if entries.len() != cases.len() || entries.iter().zip(cases).any(|(e, c)| e.prompt != c.prompt) {
+        return None;
+    }
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let (mut recall, mut valid, mut count_err, mut formed) = (0f32, 0f32, 0f32, 0usize);
+    let mut groups: Vec<(String, f32, usize)> = Vec::new();
+    for (e, c) in entries.iter().zip(cases) {
+        let mut titles: Vec<String> = Vec::new();
+        let mut junk = 0;
+        for line in e.reply.lines().map(norm).filter(|l| !l.is_empty()) {
+            match line.strip_prefix("scenario:") {
+                Some(t) => titles.push(t.trim().to_string()),
+                None if !titles.is_empty() => junk += 1,
+                None => {}
+            }
+        }
+        let unique: HashSet<&String> = titles.iter().collect();
+        let allowed: HashSet<String> = c.allowed.iter().map(|t| norm(t)).collect();
+        let hit = c.expected.iter().filter(|t| unique.contains(&norm(t))).count();
+        let r = hit as f32 / c.expected.len().max(1) as f32;
+        recall += r;
+        valid += if titles.is_empty() { 0.0 } else { titles.iter().filter(|t| allowed.contains(*t)).count() as f32 / titles.len() as f32 };
+        count_err += (titles.len() as f32 - c.expected.len() as f32).abs();
+        if !titles.is_empty() && junk == 0 && unique.len() == titles.len() { formed += 1; }
+        let group = c.source.split('/').next().unwrap_or_default();
+        match groups.iter_mut().find(|g| g.0 == group) {
+            Some(g) => { g.1 += r; g.2 += 1; }
+            None => groups.push((group.to_string(), r, 1)),
+        }
+    }
+    let n = cases.len() as f32;
+    let by = groups.iter().map(|(d, r, k)| format!("{d} {:.0}%", r / *k as f32 * 100.0)).collect::<Vec<_>>().join(", ");
+    Some(format!(
+        "PLAN SCORE recall {:.1}% | valid {:.1}% | well-formed {formed}/{} | count err {:.2} | recall by source: {by}",
+        recall / n * 100.0, valid / n * 100.0, cases.len(), count_err / n,
+    ))
+}
+
+/// What the chart / TUI shows for an eval snapshot: the planner score, else the first reply.
+fn eval_headline(entries: &[EvalLogEntry]) -> String {
+    plan_score(entries).unwrap_or_else(|| entries.first().map(|entry| {
+        if let Some(yr) = &entry.yumon_reply {
+            format!("{} [{}]", entry.reply, yr)
+        } else {
+            entry.reply.clone()
+        }
+    }).unwrap_or_default())
+}
+
 pub fn kilo_eval_prompts() -> Vec<String> {
     vec![
         "# [ derive ( Debug , Clone , Default ) ] pub struct T0 {".to_string(),
@@ -531,6 +614,7 @@ pub fn resolve_eval_prompts(config: &crate::brain::code_corpus::CodeConfig) -> V
             "gherkin" => gherkin_eval_prompts(),
             "gherkin-proc" | "gherkin_proc" => gherkin_proc_eval_prompts(),
             "gherkin-game" | "gherkin_game" => gherkin_game_eval_prompts(),
+            s if s.starts_with("gherkin-plan-") || s.starts_with("gherkin_plan_") => gherkin_plan_eval_prompts(&s["gherkin-plan-".len()..]),
             other => {
                 eprintln!("[warn] Unknown eval stage '{other}'; falling back to auto-detection");
                 auto_detect_eval_prompts(config)
@@ -563,7 +647,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
     let prompts = resolve_eval_prompts(config);
     // Pseudo-code, Gherkin and raw-code samples are plain continuations: eval prompts get no chat separator.
     let raw = config.eval_stage.as_deref().is_some_and(|s| matches!(s.to_lowercase().as_str(),
-        "pseudo" | "pseudo-code" | "pseudo_code" | "gherkin" | "gherkin-proc" | "gherkin_proc" | "gherkin-game" | "gherkin_game" | "code" | "raw_code" | "raw-code"));
+        "pseudo" | "pseudo-code" | "pseudo_code" | "gherkin" | "gherkin-proc" | "gherkin_proc" | "gherkin-game" | "gherkin_game" | "code" | "raw_code" | "raw-code") || s.starts_with("gherkin-plan") || s.starts_with("gherkin_plan"));
     crate::brain::decoder_model::RAW_CONTINUATION.store(raw, std::sync::atomic::Ordering::Relaxed);
     println!("Evaluation prompts: {} prompts loaded (stage: {})",
         prompts.len(),
@@ -1022,6 +1106,9 @@ fn append_inference_log(
                 writeln!(file, "[{}] REPLY:  {}", i + 1, entry.reply)?;
             }
         }
+    }
+    if let Some(score) = plan_score(entries) {
+        writeln!(file, "{score}")?;
     }
     Ok(())
 }
@@ -2466,13 +2553,7 @@ where
                     })?;
 
                     let entries = run_eval_prompts(&inference_model, tokenizer, prompts, stage_cfg.stage, run_cfg.max_seq_len, device, is_yumon_talk);
-                    state.last_reply = entries.first().map(|entry| {
-                        if let Some(yr) = &entry.yumon_reply {
-                            format!("{} [{}]", entry.reply, yr)
-                        } else {
-                            entry.reply.clone()
-                        }
-                    }).unwrap_or_default();
+                    state.last_reply = eval_headline(&entries);
                     if let Err(e) = append_inference_log(&inference_log_path, &run_cfg.name, stage_idx, stage_cfg.stage, state.epoch, state.total_epochs, state.batch, state.total_batches, state.avg_loss, &entries) {
                         eprintln!("⚠️  Failed to append inference log: {}", e);
                     }
@@ -2530,13 +2611,7 @@ where
                 })?;
 
                 let entries = run_eval_prompts(&inference_model, tokenizer, prompts, stage_cfg.stage, run_cfg.max_seq_len, device, is_yumon_talk);
-                state.last_reply = entries.first().map(|entry| {
-                    if let Some(yr) = &entry.yumon_reply {
-                        format!("{} [{}]", entry.reply, yr)
-                    } else {
-                        entry.reply.clone()
-                    }
-                }).unwrap_or_default();
+                state.last_reply = eval_headline(&entries);
                 if let Err(e) = append_inference_log(&inference_log_path, &run_cfg.name, stage_idx, stage_cfg.stage, state.epoch, state.total_epochs, state.batch, state.total_batches, state.avg_loss, &entries) {
                     eprintln!("⚠️  Failed to append inference log: {}", e);
                 }
@@ -3175,13 +3250,7 @@ pub fn run_with_architecture(
                             });
                             entries.push(entry);
                         }
-                        state.last_reply = entries.first().map(|entry| {
-                            if let Some(yr) = &entry.yumon_reply {
-                                format!("{} [{}]", entry.reply, yr)
-                            } else {
-                                entry.reply.clone()
-                            }
-                        }).unwrap_or_default();
+                        state.last_reply = eval_headline(&entries);
                         if let Err(e) = append_inference_log(&inference_log_path, &run_cfg.name, stage_idx, stage_cfg.stage, state.epoch, state.total_epochs, state.batch, state.total_batches, state.avg_loss, &entries) {
                             eprintln!("⚠️  Failed to append inference log: {}", e);
                         }
@@ -3242,13 +3311,7 @@ pub fn run_with_architecture(
                         });
                         entries.push(entry);
                     }
-                    state.last_reply = entries.first().map(|entry| {
-                        if let Some(yr) = &entry.yumon_reply {
-                            format!("{} [{}]", entry.reply, yr)
-                        } else {
-                            entry.reply.clone()
-                        }
-                    }).unwrap_or_default();
+                    state.last_reply = eval_headline(&entries);
                     if let Err(e) = append_inference_log(&inference_log_path, &run_cfg.name, stage_idx, stage_cfg.stage, state.epoch, state.total_epochs, state.batch, state.total_batches, state.avg_loss, &entries) {
                         eprintln!("⚠️  Failed to append inference log: {}", e);
                     }
@@ -3496,13 +3559,7 @@ pub fn run_with_architecture(
                             });
                             entries.push(entry);
                         }
-                        state.last_reply = entries.first().map(|entry| {
-                            if let Some(yr) = &entry.yumon_reply {
-                                format!("{} [{}]", entry.reply, yr)
-                            } else {
-                                entry.reply.clone()
-                            }
-                        }).unwrap_or_default();
+                        state.last_reply = eval_headline(&entries);
                         if let Err(e) = append_inference_log(&inference_log_path, &run_cfg.name, stage_idx, stage_cfg.stage, state.epoch, state.total_epochs, state.batch, state.total_batches, state.avg_loss, &entries) {
                             eprintln!("⚠️  Failed to append inference log: {}", e);
                         }
@@ -3557,13 +3614,7 @@ pub fn run_with_architecture(
                         });
                         entries.push(entry);
                     }
-                    state.last_reply = entries.first().map(|entry| {
-                        if let Some(yr) = &entry.yumon_reply {
-                            format!("{} [{}]", entry.reply, yr)
-                        } else {
-                            entry.reply.clone()
-                        }
-                    }).unwrap_or_default();
+                    state.last_reply = eval_headline(&entries);
                     if let Err(e) = append_inference_log(&inference_log_path, &run_cfg.name, stage_idx, stage_cfg.stage, state.epoch, state.total_epochs, state.batch, state.total_batches, state.avg_loss, &entries) {
                         eprintln!("⚠️  Failed to append inference log: {}", e);
                     }
@@ -4228,5 +4279,29 @@ mod memory_probe_tests {
         assert!(!is_structured_or_instruction_prompt("Should I start a business?"));
         assert!(!is_structured_or_instruction_prompt("What is the universe?"));
         assert!(!is_structured_or_instruction_prompt("Tell me about friendship."));
+    }
+}
+
+#[cfg(test)]
+mod plan_score_tests {
+    use super::*;
+
+    fn entries(reply: impl Fn(&PlanEvalCase) -> String) -> Vec<EvalLogEntry> {
+        gherkin_plan_eval_prompts("asset_3d");
+        PLAN_EVAL.get().unwrap().iter().map(|c| EvalLogEntry { prompt: c.prompt.clone(), reply: reply(c), yumon_prompt: None, yumon_reply: None }).collect()
+    }
+
+    #[test]
+    fn perfect_and_empty_plans() {
+        // The model writes lowercase, indented, sometimes with extra spaces.
+        let perfect = plan_score(&entries(|c| c.expected.iter().map(|t| format!("  scenario:  {}\n", t.to_lowercase())).collect())).unwrap();
+        let n = PLAN_EVAL.get().unwrap().len();
+        assert!(perfect.starts_with(&format!("PLAN SCORE recall 100.0% | valid 100.0% | well-formed {n}/{n} | count err 0.00")), "{perfect}");
+        let empty = plan_score(&entries(|_| String::new())).unwrap();
+        assert!(empty.starts_with(&format!("PLAN SCORE recall 0.0% | valid 0.0% | well-formed 0/{n}")), "{empty}");
+        // Repeats and trailing junk are not well-formed; other prompts are not scored.
+        let messy = plan_score(&entries(|c| format!("  scenario: {0}\n  scenario: {0}\n    given x\n", c.expected[0]))).unwrap();
+        assert!(messy.contains(&format!("well-formed 0/{n}")), "{messy}");
+        assert!(plan_score(&[EvalLogEntry { prompt: "x".into(), reply: String::new(), yumon_prompt: None, yumon_reply: None }]).is_none());
     }
 }
