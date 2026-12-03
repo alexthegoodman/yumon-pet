@@ -144,3 +144,58 @@ node ../indie-machine/scripts/score-game-logic-log.mjs checkpoints/yumon-gherkin
 
 For the page: export the specialist with `export_dec_safetensors`, quantize to int4 (hyperfield
 `npm run quantize:yumon`) and upload to Blob `yumon/gherkin-game-maxfly-int4/`.
+
+## 3D assets, grammar v4: named Three.js objects, no numbers (2026-12-03)
+
+`scripts/gherkin/asset_3d_v4.ts` (shared, a copy lives in yumon-search `src/studio/render/asset4.ts`;
+`npm run test:asset` checks they are identical) + `scripts/gherkin/asset_3d_v4_import.mjs`. A part's
+name *is* its shape: the importer builds a library from the train split of ccore/ThreeJS-3D-GLB-Assets
+(every name, name without left/right, last two words and last word seen in >= 3 assets: geometry type
+and shape parameters of the part nearest the median size, its usual posture, its median size as a
+fraction of the asset's largest side) and ships it inside the dataset's `grammar.json` as `library`,
+so it travels with the checkpoint like the templates do. A scenario only says how the part differs:
+
+```gherkin
+  Scenario: Add the ear outer
+    Then make it small, wide and tall in primary
+    And put it above the upper chest, far right and far front
+    And mirror it across x
+```
+
+- look: size minute/tiny/small/big/huge/giant (x1.74 a step), wide/narrow, tall/flat, long/short
+  ("very" = two steps), and a shape word (boxy, round, domed, faceted, cylindrical, pointed,
+  ring-shaped) only when the part's kind differs from its library object's
+- rotation: tilt forward/back, turn right/left, lean left/right, "slightly" 20 / plain 45 /
+  "fully" 90 degrees; "flip it over", "turn it around"; at most two
+- placement: the first part (the largest on the mirror planes) sits at the center; every later part
+  is "sunk into" / "on" / "above" / "far above" a face of an earlier part, or "inside" it, then
+  aligned left/right, low/high, back/front (half the parent's half size, "far" = its edge)
+- repeats: counts as words; linear spacing touching / close together / apart / far apart
+- no When line: the title names the part (it was 17% of the tokens)
+
+The importer picks every word by error (fractions of the asset) + 0.004 per word, using the
+renderer's own layout, so errors never compound down a chain; every unit is read back with the
+renderer's parser and must give the same parts.
+
+| | v3 (`gherkin-3d-v3-threejs`) | v4 (`gherkin-3d-v4-threejs`) |
+|---|---|---|
+| tokens per part | 71.3 | 47.1 |
+| parts per asset | 14.2 | 20.8 |
+| numbers in the text | ~10% of tokens | none |
+
+v4 fidelity on the train split (writer's layout vs the source meshes, 72,351 parts): part center
+error mean 2.9% of the asset's largest side (p50 1.8%, p90 5.9%), mean box IoU 0.33; 52.6% of names
+are library keys themselves, 1.3% fall to the default box. Held out (412, library from train only):
+center 2.7%, IoU 0.32, 44.5% exact names, 1.8% default box. Library: 11,640 names, grammar.json 0.9 MB.
+
+```
+node scripts/gherkin/asset_3d_v4_import.mjs        # ~5 min, -> training-cache/gherkin-3d-v4-threejs(-test)
+cargo run --release --bin cache_samples -- --files training-cache/gherkin-3d-v4-threejs/units.jsonl \
+  --kind pseudo-code --output training-cache/gherkin-3d-v4-threejs/samples.bin --max-seq-len 1024 --force
+# (same for -test)
+```
+
+`configs/studio/yumon-studio-asset-3d-v3-w384.json` now reads the v4 cache (`--check` passes: 3,443
+train, 35 held out). Not ported to v4: the procedural generator (`asset_3d.mjs`) and the planner
+(`plan.mjs --domain asset_3d`). Wings, blades and lathe profiles still become boxes or cylinders
+(Extrude/Shape/Lathe have no numeric parameters in the extraction).

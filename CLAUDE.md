@@ -587,3 +587,12 @@ Decoder growth (2026-12-03): see docs/GROW.md. `grow_dec` (src/brain/grow.rs) co
 base's logits; target shape from a fine-tune config, parity gate on mean loss. relu2 only, no JL. Asset 3D
 v3 configs `yumon-studio-asset-3d-v3-w192.json` (12.94M) and `-w384.json` (25.78M) start from
 `checkpoints/yumon-gherkin-proc-512-maxfly-w192` / `-w384`; both pass --check, not trained.
+
+Asset 3D grammar v4 (2026-12-03): see docs/GHERKIN.md "3D assets, grammar v4". No numbers: a part name
+draws a Three.js object (geometry type + shape params, posture, median size) from a library built by
+`scripts/gherkin/asset_3d_v4_import.mjs` over the import's train split and stored in grammar.json
+`library`; text has look/rotation/placement/repeat words only, no When line. Shared rules in
+`scripts/gherkin/asset_3d_v4.ts` (Node 24 runs the .ts; yumon-search `src/studio/render/asset4.ts` must
+stay identical). `training-cache/gherkin-3d-v4-threejs` (+ `-test`) with samples.bin: 47.1 tokens/part
+(v3 71.3), 20.8 parts/asset. `configs/studio/yumon-studio-asset-3d-v3-w384.json` now points at it.
+Procedural generator and planner are still v3.

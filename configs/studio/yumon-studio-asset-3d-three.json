@@ -1,9 +1,9 @@
 {
   "architecture": "decoder-only",
   "source": "../rust-code",
-  "cache": "training-cache/gherkin-3d-threejs/samples.bin",
+  "cache": "training-cache/gherkin-3d-v4-threejs/samples.bin",
   "tokenizer": "yumon_bpe",
-  "init_checkpoint": "checkpoints/yumon-gherkin-proc-512-maxfly/code_128h_8l_8a_512ff_512len_b8_DecoderOnly_f32_tok256_ngram64x8_at0_som16x4_sig4-0.5_until0.25_engram4x3x16_r8192_som3c2-4c2_at1-5_loop3x2-4_gatee_relu2_tied",
+  "init_checkpoint": "checkpoints/yumon-shinebird-maxfly/code_128h_8l_8a_512ff_512len_b16_DecoderOnly_f32_tok256_ngram64x8_at0_som16x4_sig4-0.5_until0.25_engram4x3x16_r8192_som3c2-4c2_at1-5_loop3x2-4_gatee_relu2_tied",
   "max_seq_len": 1024,
   "exclude_dirs": [
     ".git",
@@ -24,7 +24,7 @@
   "last_lr": 0.00001,
   "validation_fraction": 0.01,
   "heatmap_every": 250,
-  "out_dir": "checkpoints/yumon-studio-asset-3d-35",
+  "out_dir": "checkpoints/yumon-studio-asset-3d-v4",
   "tie_embeddings": true,
   "eval_stage": "gherkin-proc",
   "ngram": {

@@ -1,7 +1,7 @@
 {
   "architecture": "decoder-only",
   "source": "../rust-code",
-  "cache": "training-cache/gherkin-3d-v3-threejs/samples.bin",
+  "cache": "training-cache/gherkin-3d-v4-threejs/samples.bin",
   "tokenizer": "yumon_bpe",
   "init_checkpoint": "checkpoints/yumon-shinebird-maxfly-w384-grown",
   "max_seq_len": 1024,
