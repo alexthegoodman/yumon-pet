@@ -18,10 +18,10 @@
   "ff_dim": 1536,
   "batch_size": 2,
   "epochs": 2,
-  "first_lr": 0.00003,
-  "last_lr": 0.000003,
+  "first_lr": 0.0003,
+  "last_lr": 0.00003,
   "validation_fraction": 0.0005,
-  "out_dir": "checkpoints/yumon-wavebird-64m-dca",
+  "out_dir": "checkpoints/yumon-wavebird-64m-dca-2",
   "tie_embeddings": true,
   "eval_stage": "base",
   "ngram": {
