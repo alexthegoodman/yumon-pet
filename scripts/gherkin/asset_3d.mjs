@@ -11,6 +11,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { pick, chance, rand, int, cap, an, parseArgs, runGherkinGenerator } from "./lib.mjs";
 import { STEPS, LIGHTS, featureOf, mountAt } from "./asset_3d_ir.mjs";
+import { buildExtraRecipes } from "./asset_3d_recipes_extra.mjs";
 
 const GRID = parseArgs().grid ?? "token";
 const r2 = (v) => Math.round(v * 100) / 100;
@@ -486,21 +487,46 @@ export const RECIPES = {
   },
 };
 
+Object.assign(
+  RECIPES,
+  buildExtraRecipes({ kit, u, r2, int, pick, chance, wood, painted, metal, plastic, glow, glass, stone, mats, sinD, cosD }),
+);
+
 export const POOLS = {
   train: {
-    furniture: ["wooden desk", "cafe chair", "bookshelf", "bedside lamp", "coffee table"],
-    prop: ["treasure chest", "ceramic mug", "desk monitor", "lantern post", "water bottle"],
-    vehicle: ["delivery van", "hover scooter", "mine cart", "cargo boat", "toy plane"],
-    instrument: ["retro radio", "arcade cabinet", "camera body", "desk clock", "speaker box"],
+    furniture: ["wooden desk", "cafe chair", "bookshelf", "bedside lamp", "coffee table", "sofa", "bed", "wardrobe"],
+    prop: ["treasure chest", "ceramic mug", "desk monitor", "lantern post", "water bottle", "wooden barrel", "anvil", "table globe"],
+    vehicle: ["delivery van", "hover scooter", "mine cart", "cargo boat", "toy plane", "motorcycle", "helicopter", "train locomotive"],
+    instrument: ["retro radio", "arcade cabinet", "camera body", "desk clock", "speaker box", "electric guitar", "drum kit", "turntable"],
+    character: ["knight", "robot", "wizard", "astronaut", "pirate", "ninja", "farmer", "mage"],
+    creature: ["cat", "wolf", "dragon", "owl", "frog", "turtle", "bear", "deer"],
+    enemy: ["slime", "skeleton", "stone golem", "sentry turret", "shadow imp", "mimic chest", "spider bot", "fire elemental"],
+    weapon: ["broadsword", "battle axe", "longbow", "magic staff", "heater shield", "warhammer", "crossbow", "spear"],
+    building: ["cottage", "watchtower", "stone bridge", "wishing well", "lighthouse", "tent", "shrine", "barn"],
+    nature: ["pine tree", "oak tree", "boulder", "giant mushroom", "cactus", "crystal cluster", "fern bush", "campfire"],
+    machine: ["generator", "tower crane", "drill press", "windmill", "conveyor belt", "water pump", "vending machine", "printer"],
+    item: ["potion bottle", "skeleton key", "cut gem", "backpack", "scroll", "gold coin", "medkit", "flashlight"],
   },
   test: {
     furniture: ["bar stool", "nightstand"],
     prop: ["compass box", "trophy cup"],
     vehicle: ["kayak", "tractor"],
     instrument: ["synthesizer", "telescope"],
+    character: ["ranger", "mech pilot"],
+    creature: ["fox", "penguin"],
+    enemy: ["ice wraith", "bone knight"],
+    weapon: ["katana", "halberd"],
+    building: ["gazebo", "gatehouse"],
+    nature: ["palm tree", "stump"],
+    machine: ["lathe", "steam boiler"],
+    item: ["pocket watch", "spellbook"],
   },
 };
-export const KINDS = ["furniture", "prop", "vehicle", "instrument"];
+export const KINDS = [
+  "furniture", "prop", "vehicle", "instrument",
+  "character", "creature", "enemy", "weapon",
+  "building", "nature", "machine", "item",
+];
 
 /** Drop undefined extras so the writer only sees real options. */
 export const clean = (p) => Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined));

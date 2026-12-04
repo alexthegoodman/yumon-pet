@@ -2,8 +2,8 @@
 // asset_3d.mjs into v4 format (no numbers; library-backed part names + relative placement/size),
 // writing <out> (train) and <out>-test (test themes).
 //
-//   node scripts/gherkin/asset_3d_v4_proc.mjs [--out training-cache/gherkin-3d-v4-proc] [--count 10000] [--test-count 400] [--context 512] [--seed 42]
-import { pick, chance, parseArgs, loadTokenCounter, seed } from "./lib.mjs";
+//   node scripts/gherkin/asset_3d_v4_proc.mjs [--out training-cache/gherkin-3d-v4-proc] [--per-object 100] [--test-per-object 25] [--context 512] [--seed 42]
+import { pick, chance, shuffle, parseArgs, loadTokenCounter, seed } from "./lib.mjs";
 import { LIGHTS } from "./asset_3d_ir.mjs";
 import { RECIPES, POOLS, KINDS, resolveMounts } from "./asset_3d.mjs";
 import { buildLibrary, writeV4Datasets } from "./asset_3d_v4_fit.mjs";
@@ -11,6 +11,8 @@ import { I3, mul, rot, halfBox, copiesOf } from "./asset_3d_v4.ts";
 
 const args = parseArgs();
 const OUT = args.out ?? "training-cache/gherkin-3d-v4-proc";
+const PER_OBJECT = args["per-object"] !== undefined ? Number(args["per-object"]) : (args.count === undefined ? 100 : 0);
+const TEST_PER_OBJECT = args["test-per-object"] !== undefined ? Number(args["test-per-object"]) : (args["test-count"] === undefined ? 25 : 0);
 const COUNT = Number(args.count ?? 10000);
 const TEST_COUNT = Number(args["test-count"] ?? 400);
 const CONTEXT = Number(args.context ?? 512);
@@ -108,15 +110,33 @@ function buildPreparedAsset(id, kind, assetName, split) {
 }
 
 const t0 = Date.now();
+function samplePairs(pool, totalCount, perObject) {
+  if (perObject > 0) {
+    const pairs = [];
+    for (const kind of KINDS) {
+      for (const assetName of pool[kind]) {
+        for (let i = 0; i < perObject; i++) pairs.push([kind, assetName]);
+      }
+    }
+    return shuffle(pairs);
+  }
+  const pairs = [];
+  for (let i = 0; i < totalCount; i++) {
+    const kind = pick(KINDS);
+    pairs.push([kind, pick(pool[kind])]);
+  }
+  return pairs;
+}
+
 const prepared = [];
-for (let i = 0; i < COUNT; i++) {
-  const kind = pick(KINDS);
-  const assetName = pick(POOLS.train[kind]);
+const trainPairs = samplePairs(POOLS.train, COUNT, PER_OBJECT);
+for (let i = 0; i < trainPairs.length; i++) {
+  const [kind, assetName] = trainPairs[i];
   prepared.push(buildPreparedAsset(`proc-${String(i).padStart(6, "0")}`, kind, assetName, "train"));
 }
-for (let i = 0; i < TEST_COUNT; i++) {
-  const kind = pick(KINDS);
-  const assetName = pick(POOLS.test[kind]);
+const testPairs = samplePairs(POOLS.test, TEST_COUNT, TEST_PER_OBJECT);
+for (let i = 0; i < testPairs.length; i++) {
+  const [kind, assetName] = testPairs[i];
   prepared.push(buildPreparedAsset(`proc-test-${String(i).padStart(5, "0")}`, kind, assetName, "validation"));
 }
 
