@@ -66,8 +66,11 @@ as expected from the plain-residual start at LR 3e-5.
   loop must already use `inject: none`.
 - Record: mixes are `YumonDecBrain.dca`, the last field; older checkpoints load as `EngramDecBrain`.
   Metadata gains `dca`.
+- Export: `export_dec_safetensors` writes the mixes as `dca.N.b` / `dca.N.w` and `"dca"` in
+  config.json; hyperfield `examples/yumon/model.ts` runs them (`DcaStack`). The names do not end in
+  `weight`, so `quantize:yumon` leaves them f32.
 - Not supported: residual JL maps (width changes mid-stack), `forward_probe` / wir_decoder,
-  `grow_dec`, `export_dec_safetensors` (model.ts has no DCA), python-train.
+  `grow_dec`, python-train.
 - `train_code --check` now prints the decoder's parameter count.
 
 ## Configs

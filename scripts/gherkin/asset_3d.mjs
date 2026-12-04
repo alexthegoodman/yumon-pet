@@ -7,6 +7,8 @@
 //   node scripts/gherkin/asset_3d.mjs --out training-cache/gherkin-3d-v3-test --count 400 --themes test --seed 7 --context 1024
 //   ... --import training-cache/gherkin-3d-v3-threejs/units.jsonl   (adds asset_3d_import.mjs output)
 //   ... --grid int   (whole units instead of the single-token grid; asset_3d_ir.mjs GRIDS)
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { pick, chance, rand, int, cap, an, parseArgs, runGherkinGenerator } from "./lib.mjs";
 import { STEPS, LIGHTS, featureOf, mountAt } from "./asset_3d_ir.mjs";
 
@@ -38,7 +40,7 @@ function kit() {
 }
 
 /** Mounted centers follow their parents: recompute in order after any recipe moved a part. */
-function resolveMounts(parts) {
+export function resolveMounts(parts) {
   const by = {};
   for (const p of parts) {
     if (p.mount) p.at = mountAt(by[p.mount.parent], p, p.mount.side).map(r2);
@@ -64,7 +66,7 @@ const mats = (...picks) => picks.map((p, i) => [["primary", "secondary", "accent
 const sinD = (d) => Math.sin((d * Math.PI) / 180), cosD = (d) => Math.cos((d * Math.PI) / 180);
 
 // Each recipe: () => { materials, parts }. Ground at y = 0, centered on x/z, front is +z.
-const RECIPES = {
+export const RECIPES = {
   // ---------- furniture ----------
   "cafe chair"() {
     const k = kit();
@@ -484,7 +486,7 @@ const RECIPES = {
   },
 };
 
-const POOLS = {
+export const POOLS = {
   train: {
     furniture: ["wooden desk", "cafe chair", "bookshelf", "bedside lamp", "coffee table"],
     prop: ["treasure chest", "ceramic mug", "desk monitor", "lantern post", "water bottle"],
@@ -498,36 +500,38 @@ const POOLS = {
     instrument: ["synthesizer", "telescope"],
   },
 };
-const KINDS = ["furniture", "prop", "vehicle", "instrument"];
+export const KINDS = ["furniture", "prop", "vehicle", "instrument"];
 
 /** Drop undefined extras so the writer only sees real options. */
-const clean = (p) => Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined));
+export const clean = (p) => Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined));
 
-await runGherkinGenerator({
-  title: "Procedural 3D Asset Gherkin IR (v3)",
-  repo: "procedural-3d",
-  defaultOut: "training-cache/gherkin-3d-v3",
-  steps: STEPS,
-  kinds: KINDS,
-  pools: POOLS,
-  buildFeature(kind, pool) {
-    const asset = pick(pool[kind]);
-    const { materials, parts } = RECIPES[asset]();
-    resolveMounts(parts);
-    const used = new Set(parts.map((p) => p.slot));
-    return {
-      domain: `${kind}:${asset}`,
-      ...featureOf({
-        name: cap(asset),
-        kind,
-        thing: an(asset),
-        // Only the slots a part uses, in slot order, so the Background never lists a dead material.
-        materials: materials.filter(([slot]) => used.has(slot)),
-        light: chance(0.75) ? pick(LIGHTS) : undefined,
-        parts: parts.map(clean),
-        pitch: chance(0.95),
-        grid: GRID,
-      }),
-    };
-  },
-});
+if (import.meta.url === pathToFileURL(path.resolve(process.argv[1] ?? "")).href) {
+  await runGherkinGenerator({
+    title: "Procedural 3D Asset Gherkin IR (v3)",
+    repo: "procedural-3d",
+    defaultOut: "training-cache/gherkin-3d-v3",
+    steps: STEPS,
+    kinds: KINDS,
+    pools: POOLS,
+    buildFeature(kind, pool) {
+      const asset = pick(pool[kind]);
+      const { materials, parts } = RECIPES[asset]();
+      resolveMounts(parts);
+      const used = new Set(parts.map((p) => p.slot));
+      return {
+        domain: `${kind}:${asset}`,
+        ...featureOf({
+          name: cap(asset),
+          kind,
+          thing: an(asset),
+          // Only the slots a part uses, in slot order, so the Background never lists a dead material.
+          materials: materials.filter(([slot]) => used.has(slot)),
+          light: chance(0.75) ? pick(LIGHTS) : undefined,
+          parts: parts.map(clean),
+          pitch: chance(0.95),
+          grid: GRID,
+        }),
+      };
+    },
+  });
+}

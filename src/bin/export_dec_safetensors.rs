@@ -5,7 +5,8 @@
 //!
 //! Writes into <out dir>:
 //!   model.safetensors  f32 weights under the names of hyperfield/examples/yumon/model.ts
-//!                      (nn.Linear [out, in] layout: Burn's [in, out] Linear weights are transposed)
+//!                      (nn.Linear [out, in] layout: Burn's [in, out] Linear weights are transposed;
+//!                      DCA mixes keep Burn's names, dca.N.b / dca.N.w)
 //!   config.json        {"model": ...} for model.ts: the decoder config, plus each Engram
 //!                      layer's hash multipliers and primes (StdRng draws, not in the record)
 //!   tokenizer.json     copied
@@ -65,6 +66,8 @@ fn rename(path: &str, linear: bool, ngram_layers: &[usize], engram_layers: &[usi
             };
             format!("engram.{layer}.{name}")
         }
+        // DCA mixes (dca.rs): dca.N.b [slots, width] and dca.N.w [width], q/k/v per loop step then the final one.
+        "dca" => path.to_string(),
         "jl" => bail!("JL maps are not exported (no checkpoint for Hyperfield uses them yet)"),
         "embedding" | "embed_in" | "head_down" | "blocks" | "norm" => path.to_string(),
         other => bail!("unknown tensor {other} ({path}, linear {linear})"),
@@ -167,10 +170,10 @@ fn main() -> Result<()> {
         "mlp_kind": config.mlp_kind,
         "engram": engram_json,
         "loop": config.looped,
+        "dca": config.dca,
         "weights": "model.safetensors",
     });
     if config.jl.as_ref().is_some_and(|j| j.active()) { bail!("JL maps are not exported"); }
-    if config.dca.is_some() { bail!("DCA mixes are not exported (model.ts has no DCA yet)"); }
     std::fs::write(out_dir.join("config.json"), serde_json::to_string_pretty(&json!({"model": model_cfg, "source": src}))?)?;
     std::fs::copy(src_dir.join("tokenizer.json"), out_dir.join("tokenizer.json"))?;
     // The step templates the run was trained on (train.rs pins them next to model.bin).
