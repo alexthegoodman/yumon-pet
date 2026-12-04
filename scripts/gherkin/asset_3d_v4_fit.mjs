@@ -161,6 +161,13 @@ function fitPut(target, half, laid, lambda) {
   let best = null;
   const levels = (v) => (Math.abs(v) < 0.25 ? 0 : Math.sign(v) * (Math.abs(v) < 0.75 ? 1 : 2));
   for (const q of laid) {
+    // Penalize mounting a centered part onto an off-center mirrored/radial/linear copy.
+    let symPen = 0;
+    for (const a of [0, 2]) {
+      if ((q.mirror?.includes(a) || (q.radial ?? 1) > 1 || q.linear?.axis === a) && Math.abs(q.at[a]) > 0.02 && Math.abs(target[a]) < 0.015) {
+        symPen += 0.2;
+      }
+    }
     const f = [0, 1, 2].map((i) => (target[i] - q.at[i]) / Math.max(1e-6, q.half[i]));
     const align = f.map(levels);
     for (const side of [null, ...SIDES]) {
@@ -170,8 +177,9 @@ function fitPut(target, half, laid, lambda) {
         const put = { side, depth, align: al };
         const at = putAt(put, q.at, q.half, half);
         const err = dist(at, target);
+        const linPen = q.linear && depth >= 2 ? 0.15 : 0;
         const words = (side === null ? 3 : [3, 2, 1, 2][depth]) + al.filter(Boolean).length * 1.5;
-        const cost = err + lambda * words;
+        const cost = err + symPen + linPen + lambda * words;
         if (!best || cost < best.cost) best = { cost, err, put: { ...put, parent: q.name }, at };
       }
     }
@@ -185,29 +193,16 @@ export function fitAsset(asset, ps, lib, lambda) {
   const ok = (p) => (!needX || Math.abs(p.at[0]) < tol) && (!needZ || Math.abs(p.at[2]) < tol);
   const anchors = ps.filter(ok);
   const anchor = (anchors.length ? anchors : ps).reduce((b, p) => (volOf(p) > volOf(b) ? p : b));
-  const order = [anchor, ...ps.filter((p) => p !== anchor)];
   const seen = new Map();
-  const named = [];
-  for (const p of order) {
+  const prep = (p) => {
     const k = seen.get(p.base) ?? 0;
-    if (k > ORDINALS.length) continue;
+    if (k > ORDINALS.length) return null;
     seen.set(p.base, k + 1);
-    named.push({ p, name: k ? `${ORDINALS[k - 1]} ${p.base}` : p.base });
-  }
-  const origin = anchor.at;
-  const laid = [], specs = [], errs = [];
-  for (const { p, name } of named) {
+    const name = k ? `${ORDINALS[k - 1]} ${p.base}` : p.base;
     const { entry, key } = resolve(lib, name);
     const shape = fitShape(p, entry, lambda);
     const spec = { name, slot: p.slot, look: shape.look, put: null, turns: shape.turns, mirror: [...(p.mirror ?? [])] };
     const { half } = shapeAndSize(entry, spec);
-    const target = p.at.map((v, i) => v - origin[i]);
-    let at = [0, 0, 0];
-    if (laid.length) {
-      const b = fitPut(target, half, laid, lambda);
-      spec.put = b.put;
-      at = b.at;
-    }
     if (p.radial) spec.radial = parseCount(countText(p.radial));
     if (p.linear) {
       const own = 2 * half[p.linear.axis];
@@ -215,12 +210,30 @@ export function fitAsset(asset, ps, lib, lambda) {
       const sp = Object.entries(SPACING).reduce((b, e) => (Math.abs(Math.log(e[1] / ratio)) < Math.abs(Math.log(b[1] / ratio)) ? e : b));
       spec.linear = { count: parseCount(countText(p.linear.count)), axis: p.linear.axis, sign: Math.sign(p.linear.step) || 1, spacing: sp[1] };
     }
+    return { p, name, key, shape, spec, half, target: p.at.map((v, i) => v - anchor.at[i]) };
+  };
+  const first = prep(anchor);
+  const remaining = ps.filter((p) => p !== anchor).map(prep).filter(Boolean);
+  const laid = [], specs = [], errs = [];
+  const push = (item, at) => {
+    const { p, name, key, shape, spec, half, target } = item;
     specs.push(spec);
-    laid.push({ name, at, half });
+    laid.push({ name, at, half, mirror: p.mirror, radial: p.radial, linear: spec.linear });
     const th = halfBox(p.R, p.size);
     const inter = [0, 1, 2].reduce((v, i) => v * Math.max(0, Math.min(at[i] + half[i], target[i] + th[i]) - Math.max(at[i] - half[i], target[i] - th[i])), 1);
     const vr = 8 * half[0] * half[1] * half[2], vt = 8 * th[0] * th[1] * th[2];
     errs.push({ center: dist(at, target), iou: inter / (vr + vt - inter), rot: shape.rotErr, hit: key === baseName(name), fallback: key === null });
+  };
+  push(first, [0, 0, 0]);
+  while (remaining.length) {
+    let bi = 0, best = null;
+    for (let i = 0; i < remaining.length; i++) {
+      const b = fitPut(remaining[i].target, remaining[i].half, laid, lambda);
+      if (!best || b.cost < best.cost) [bi, best] = [i, b];
+    }
+    const item = remaining.splice(bi, 1)[0];
+    item.spec.put = best.put;
+    push(item, best.at);
   }
   return { specs, errs };
 }

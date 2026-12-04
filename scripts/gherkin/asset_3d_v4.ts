@@ -123,7 +123,7 @@ export const COUNT_WORDS: Record<number, string> = {
 /** [negative, positive] repeat direction per axis. */
 export const DIR_WORDS: [string, string][] = [["to the left", "to the right"], ["downward", "upward"], ["backward", "forward"]];
 /** Repeat spacing: step = this x its own size along the axis. */
-export const SPACING: Record<string, number> = { touching: 1, "close together": 1.5, apart: 2.5, "far apart": 5 };
+export const SPACING: Record<string, number> = { touching: 1, "close together": 1.5, apart: 2.5, "far apart": 5, "very far apart": 12 };
 export const ORDINALS = ["second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth"];
 
 // ---------- small linear algebra ----------

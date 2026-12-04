@@ -32,8 +32,9 @@ function geoOf(p) {
     case "capsule": return { g: "Capsule" };
     case "torus": return { g: "Torus" };
     case "cylinder":
-      if (p.taper !== undefined && p.taper < 1) {
-        return { g: "Cylinder", p: { radiusTop: Math.round(p.taper * 1000) / 1000, radiusBottom: 1, radialSegments: 16 } };
+      if (p.taper !== undefined && p.taper !== 1) {
+        const mx = Math.max(1, p.taper);
+        return { g: "Cylinder", p: { radiusTop: Math.round((p.taper / mx) * 1000) / 1000, radiusBottom: Math.round((1 / mx) * 1000) / 1000, radialSegments: 16 } };
       }
       return { g: "Cylinder", p: { radialSegments: 16 } };
     default: return { g: "Box" };
