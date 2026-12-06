@@ -2,6 +2,8 @@
 
 pub mod model;
 pub mod decoder_model;
+pub mod safetensors_loader;
+pub type WgpuInferenceBackend = burn_cubecl::CubeBackend<cubecl::wgpu::WgpuRuntime, f32, i32, u32>;
 pub mod jl;
 pub mod ngrammer;
 pub mod engram;

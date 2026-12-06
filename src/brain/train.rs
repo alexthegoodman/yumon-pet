@@ -50,16 +50,16 @@ use crate::brain::{
 // flash attention op in flash_attn/backend.rs applies, and use Burn's
 // BalancedCheckpointing: memory-bound ops (elementwise, norms, activations,
 // reshapes) are recomputed during backward instead of stored.
-#[cfg(not(any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop")))))]
+#[cfg(not(all(feature = "cuda", any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop"))))))]
 pub type TrainBackend = burn::backend::Autodiff<
     burn_cubecl::CubeBackend<cubecl::wgpu::WgpuRuntime, f32, i32, u32>,
     burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing,
 >;
-#[cfg(not(any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop")))))]
+#[cfg(not(all(feature = "cuda", any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop"))))))]
 pub type TrainRuntime = cubecl::wgpu::WgpuRuntime;
-#[cfg(any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop"))))]
+#[cfg(all(feature = "cuda", any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop")))))]
 pub type TrainBackend = CudaTrainBackend;
-#[cfg(any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop"))))]
+#[cfg(all(feature = "cuda", any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop")))))]
 pub type TrainRuntime = CudaTrainRuntime;
 // pub type TrainBackend = burn::backend::Autodiff<burn::backend::NdArray<f32>>;
 
@@ -70,14 +70,17 @@ pub type TrainRuntime = CudaTrainRuntime;
 // Keep the explicit BF16 alias for optional kernel regression tests.
 // Bools are u32 like local WGPU (u8 until 2026-11-19, when RunPod runs trained to an
 // impossible loss and incoherent output while the same config was fine locally).
+#[cfg(feature = "cuda")]
 pub type CudaTrainBackend = burn::backend::Autodiff<
     burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime, f32, i32, u32>,
     burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing,
 >;
+#[cfg(feature = "cuda")]
 pub type CudaBf16TrainBackend = burn::backend::Autodiff<
     burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime, burn::tensor::bf16, i32, u32>,
     burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing,
 >;
+#[cfg(feature = "cuda")]
 pub type CudaTrainRuntime = cubecl::cuda::CudaRuntime;
 
 // Max sequence length during training (tokens)
@@ -850,8 +853,13 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
 /// Tiny CUDA verification is kept independent of corpus preparation so the
 /// deployed train_code binary can check the real RunPod backend before training.
 pub fn cuda_moe_smoke_test() -> Result<()> {
-    println!("CUDA/FP32 MoE smoke test: Flash Attention + BalancedCheckpointing");
-    tiny_moe_smoke::<CudaTrainBackend>(&Default::default(), burn::tensor::DType::F32)
+    #[cfg(feature = "cuda")]
+    {
+        println!("CUDA/FP32 MoE smoke test: Flash Attention + BalancedCheckpointing");
+        return tiny_moe_smoke::<CudaTrainBackend>(&Default::default(), burn::tensor::DType::F32);
+    }
+    #[cfg(not(feature = "cuda"))]
+    anyhow::bail!("cuda_moe_smoke_test requires the `cuda` feature")
 }
 
 fn tiny_moe_smoke<B>(device: &B::Device, expected_dtype: burn::tensor::DType) -> Result<()>
@@ -2974,13 +2982,13 @@ pub fn run_with_architecture(
     max_articles:      usize,
     architecture: Architecture,
 ) -> Result<()> {
-    #[cfg(not(any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop")))))]
+    #[cfg(not(all(feature = "cuda", any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop"))))))]
     let device = burn::backend::wgpu::WgpuDevice::default();
-    #[cfg(any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop"))))]
+    #[cfg(all(feature = "cuda", any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop")))))]
     let device = burn::backend::cuda::CudaDevice::default();
-    #[cfg(any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop"))))]
+    #[cfg(all(feature = "cuda", any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop")))))]
     println!("Training precision: FP32 parameters, activations, gradients and optimizer moments.");
-    #[cfg(not(any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop")))))]
+    #[cfg(not(all(feature = "cuda", any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop"))))))]
     println!("Training precision: FP32 (local WGPU backend).");
     let label_keywords   = build_label_keywords();
     let keyword_index    = build_keyword_index(&label_keywords);

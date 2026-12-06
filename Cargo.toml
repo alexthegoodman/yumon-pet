@@ -140,7 +140,8 @@ path = "src/bin/gen_synthetic_v2.rs"
 # `--no-default-features` there to skip needing GTK/WebKit/udev dev packages.
 default = ["desktop"]
 # Also select the RunPod CUDA/FP32 training backend on non-Linux hosts.
-cuda-training = []
+cuda = ["burn/cuda", "cubecl/cuda"]
+cuda-training = ["cuda"]
 desktop = [
     "dep:tao", "dep:wry", "dep:gilrs", "dep:ab_glyph",
     "dep:three-d", "dep:three-d-asset",
@@ -159,9 +160,9 @@ fancy-regex = "0.17.0"
 textwrap = "0.16.2"
 derive-new = "0.7"
 unicode-width = "0.2"
-cubecl = { version = "0.9", features = ["wgpu", "cuda"] }
+cubecl = { version = "0.9", features = ["wgpu"] }
 cubecl-common = { version = "0.9", features = ["serde"] }
-burn = { version = "0.20", features = ["autodiff", "wgpu", "cuda"] }
+burn = { version = "0.20", features = ["autodiff", "wgpu"] }
 burn-cubecl = { version = "0.20", default-features = false }
 # PyTorch checkpoint import (import_torch_dec).
 burn-store = { version = "0.20", default-features = false, features = ["std", "pytorch"] }

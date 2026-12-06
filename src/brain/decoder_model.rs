@@ -1453,6 +1453,13 @@ impl<B: FlashAttention> YumonDecBrain<B> {
         let model = config.init::<B>(device).load_record(record);
         Ok((model, tokenizer, config))
     }
+
+    pub fn load_safetensors(
+        directory: impl AsRef<std::path::Path>,
+        device: &B::Device,
+    ) -> Result<(Self, TokenizerKind, YumonDecBrainConfig)> {
+        super::safetensors_loader::load_safetensors(directory.as_ref(), device)
+    }
 }
 
 // ─── Metadata ─────────────────────────────────────────────────────────────────
