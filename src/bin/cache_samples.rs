@@ -80,6 +80,12 @@ struct Args {
     /// `{"text"}` records, one whole plain-text sample each; scripts/pseudo/prep.mjs).
     #[arg(long, default_value = "auto")]
     kind: String,
+    /// Preserve input sample order instead of shuffling in DataLoader.
+    #[arg(long)]
+    no_shuffle: bool,
+    /// Optional cache header `order` tag (e.g. "ts-complexity-v1"); implies --no-shuffle.
+    #[arg(long)]
+    order: Option<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -200,6 +206,9 @@ fn main() -> Result<()> {
     if let Some(limit) = args.limit {
         loader = loader.total_limit(limit);
     }
+    if args.no_shuffle || args.order.is_some() {
+        loader = loader.no_shuffle(true);
+    }
     let started = std::time::Instant::now();
     let samples = loader
         .load(&tokenizer, &keyword_index, args.max_seq_len)
@@ -210,7 +219,7 @@ fn main() -> Result<()> {
         println!("target: {}", tokenizer.decode(&sample.target_labels));
     }
 
-    let metadata = sample_cache::write_cache_with_objective(
+    let metadata = sample_cache::write_cache_ordered(
         &args.output,
         &tokenizer,
         stage,
@@ -218,6 +227,7 @@ fn main() -> Result<()> {
         args.seed,
         &samples,
         objective,
+        args.order.as_deref(),
     )?;
     println!(
         "Cached {} samples to {} ({:.1} MiB) in {:.1}s",

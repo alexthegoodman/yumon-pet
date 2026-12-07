@@ -24,6 +24,7 @@ const SELF_CONTAINED = Number(args["self-contained"] ?? 0.25);
 const SEED = Number(args.seed ?? 4815162342 % 2 ** 32);
 const TOKENIZER = args.tokenizer ?? "yumon_bpe/tokenizer.json";
 const HYPERFIELD = args.hyperfield ?? "../hyperfield/dist/index.js";
+const RAW = "raw" in args && args.raw !== "false";
 
 const REPO_GROUP = { TheAlgorithms_TypeScript: "algorithms", doocs_leetcode: "algorithms", "trekhleb_javascript-algorithms": "algorithms",
   "toss_es-toolkit": "utilities", "date-fns_date-fns": "utilities", remeda_remeda: "utilities", sodiray_radash: "utilities" };
@@ -83,7 +84,8 @@ for (const repo of fs.readdirSync(SRC, { withFileTypes: true }).filter((e) => e.
     for (const [k, n] of Object.entries(r.skipped)) stats.unsupported[k] = (stats.unsupported[k] ?? 0) + n;
     stats.units += r.units.length;
     const fits = (u) => {
-      if (u.tokens === undefined) u.tokens = tok.encode(u.text, { addSpecialTokens: false }).length;
+      const sample = RAW ? u.source : u.text;
+      if (u.tokens === undefined) u.tokens = tok.encode(sample, { addSpecialTokens: false }).length;
       return u.tokens <= budget;
     };
     // A class that fits whole replaces its method units.
@@ -100,12 +102,13 @@ for (const repo of fs.readdirSync(SRC, { withFileTypes: true }).filter((e) => e.
       if (u.kind === "class" && !/^(static |async )*(generator )?function |^constructor|^(static )?(property|setter) /m.test(u.text)) { stats.fields_only++; continue; }
       // Base64, minified data and non-Latin text are not code worth learning.
       if (/[^\x00-\x7f]{8,}/.test(u.text) || /[A-Za-z0-9+/=]{80,}/.test(u.text)) { stats.odd++; continue; }
-      const key = u.text.replace(/\s+/g, " ");
+      const sample = RAW ? u.source : u.text;
+      const key = sample.replace(/\s+/g, " ");
       if (seen.has(key)) { stats.duplicate++; continue; }
       seen.add(key);
       const group = REPO_GROUP[repo] ?? (u.external <= SELF_CONTAINED ? "app-self" : "app-glue");
       (keep[group] ??= []).push({ repo, file: path.relative(SRC, file).replace(/\\/g, "/"), line: u.line, kind: u.kind,
-        name: u.name, group, external: Number(u.external.toFixed(3)), tokens: u.tokens, text: u.text, source: u.source });
+        name: u.name, group, external: Number(u.external.toFixed(3)), tokens: u.tokens, text: sample, source: u.source });
     }
     for (const [group, units] of Object.entries(keep)) {
       ((pools[group] ??= {})[repo] ??= []).push(...shuffle(units).slice(0, PER_FILE));

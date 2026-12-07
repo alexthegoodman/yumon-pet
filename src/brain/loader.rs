@@ -102,6 +102,7 @@ pub struct DataLoader {
     total_limit:  Option<usize>,
     seed:         u64,
     stage:        TrainingStage,
+    no_shuffle:   bool,
 }
 
 impl DataLoader {
@@ -111,6 +112,7 @@ impl DataLoader {
             total_limit: None,
             seed:        4815162342,
             stage,
+            no_shuffle:  false,
         }
     }
 
@@ -129,6 +131,12 @@ impl DataLoader {
     /// Seed for the RNG (default: 4815162342 for reproducibility).
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
+        self
+    }
+
+    /// Preserve input sample order instead of shuffling before the total cap.
+    pub fn no_shuffle(mut self, yes: bool) -> Self {
+        self.no_shuffle = yes;
         self
     }
 
@@ -458,21 +466,25 @@ impl DataLoader {
 
         // 4. Global shuffle then total cap
         if is_dpo {
-            let num_pairs = all.len() / 2;
-            let mut pair_indices: Vec<usize> = (0..num_pairs).collect();
-            pair_indices.shuffle(&mut rng);
-            let mut shuffled = Vec::with_capacity(all.len());
-            for p in pair_indices {
-                shuffled.push(all[2 * p].clone());
-                shuffled.push(all[2 * p + 1].clone());
+            if !self.no_shuffle {
+                let num_pairs = all.len() / 2;
+                let mut pair_indices: Vec<usize> = (0..num_pairs).collect();
+                pair_indices.shuffle(&mut rng);
+                let mut shuffled = Vec::with_capacity(all.len());
+                for p in pair_indices {
+                    shuffled.push(all[2 * p].clone());
+                    shuffled.push(all[2 * p + 1].clone());
+                }
+                all = shuffled;
             }
-            all = shuffled;
             if let Some(n) = self.total_limit {
                 let pair_limit = n / 2;
                 all.truncate(pair_limit * 2);
             }
         } else {
-            all.shuffle(&mut rng);
+            if !self.no_shuffle {
+                all.shuffle(&mut rng);
+            }
             if let Some(n) = self.total_limit {
                 all.truncate(n);
             }

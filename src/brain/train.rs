@@ -291,12 +291,19 @@ pub struct RunConfig {
 /// qualitative inference check, for a well-rounded read on output quality
 /// (a single prompt can look fine or awful by chance).
 pub fn code_eval_prompts() -> Vec<String> {
+    // vec![
+    //     "pub struct RunConfig {".to_string(),
+    //     "/// A video encoder accepts pixel data".to_string(),
+    //     "/// Process the data".to_string(),
+    //     "pub fn softmax(logits: &[f32]) -> Vec<f32> {".to_string(),
+    //     "let reverb_params = |mix: f64| {".to_string(),
+    // ]
     vec![
-        "pub struct RunConfig {".to_string(),
-        "/// A video encoder accepts pixel data".to_string(),
-        "/// Process the data".to_string(),
-        "pub fn softmax(logits: &[f32]) -> Vec<f32> {".to_string(),
-        "let reverb_params = |mix: f64| {".to_string(),
+        "function repeatedNTimes(nums: number[])".to_string(),
+        "function longestWord(words: string[])".to_string(),
+        "function deleteGreatestValue(grid: number[][])".to_string(),
+        "export function hashedBody(body: unknown)".to_string(),
+        "private getClient()".to_string(),
     ]
 }
 
