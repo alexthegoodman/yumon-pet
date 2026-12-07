@@ -12,6 +12,10 @@ name = "cache_samples"
 path = "src/bin/cache_samples.rs"
 
 [[bin]]
+name = "augment_cache"
+path = "src/bin/augment_cache.rs"
+
+[[bin]]
 name = "train_ui"
 path = "src/bin/train_ui.rs"
 required-features = ["desktop"]

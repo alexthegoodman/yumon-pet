@@ -338,6 +338,91 @@ impl NGramDecompressor {
         score
     }
 
+    /// Compute Stupid Backoff score and the highest matched N-gram order (1..=4).
+    /// Returns `(score, matched_order)` where `matched_order >= 2` means at least a bigram hit.
+    pub fn score_candidate_with_order(
+        &self,
+        candidate_id: WordId,
+        c3: WordId,
+        c2: WordId,
+        c1: WordId,
+    ) -> (f64, usize) {
+        const ALPHA: f64 = 0.4;
+
+        if self.order >= 4 && c3 != UNK_ID && c2 != UNK_ID && c1 != UNK_ID {
+            if let Some(&count) = self.fourgrams.get(&(c3, c2, c1, candidate_id)) {
+                if let Some(&ctx_total) = self.fourgram_contexts.get(&(c3, c2, c1)) {
+                    if ctx_total > 0 {
+                        return ((count as f64) / (ctx_total as f64), 4);
+                    }
+                }
+            }
+        }
+
+        if c2 != UNK_ID && c1 != UNK_ID {
+            let weight = if self.order >= 4 { ALPHA } else { 1.0 };
+            if let Some(&count) = self.trigrams.get(&(c2, c1, candidate_id)) {
+                if let Some(&ctx_total) = self.trigram_contexts.get(&(c2, c1)) {
+                    if ctx_total > 0 {
+                        return (weight * (count as f64) / (ctx_total as f64), 3);
+                    }
+                }
+            }
+        }
+
+        if c1 != UNK_ID {
+            let weight = if self.order >= 4 { ALPHA * ALPHA } else { ALPHA };
+            if let Some(&count) = self.bigrams.get(&(c1, candidate_id)) {
+                if let Some(&ctx_total) = self.bigram_contexts.get(&c1) {
+                    if ctx_total > 0 {
+                        return (weight * (count as f64) / (ctx_total as f64), 2);
+                    }
+                }
+            }
+        }
+
+        let weight = if self.order >= 4 { ALPHA * ALPHA * ALPHA } else { ALPHA * ALPHA };
+        let unigram_c = self.unigram_counts.get(candidate_id as usize).copied().unwrap_or(0);
+        let vocab_size = self.id_to_word.len() as f64;
+        let total = (self.total_unigrams.max(1)) as f64;
+        let score = if unigram_c > 0 {
+            weight * (unigram_c as f64) / total
+        } else {
+            weight * 1.0 / (total + vocab_size)
+        };
+        (score, 1)
+    }
+
+    /// Score a word in-place using both left and right N-gram context.
+    /// Returns `(log_prob, left_order, right_order)` so callers can require bigram+ support.
+    pub fn score_bidirectional_window(
+        &self,
+        prev3: WordId,
+        prev2: WordId,
+        prev1: WordId,
+        word: WordId,
+        next1: WordId,
+        next2: WordId,
+    ) -> (f64, usize, usize) {
+        let (left_score, left_order) = self.score_candidate_with_order(word, prev3, prev2, prev1);
+        let mut log_prob = left_score.max(1e-12).ln();
+        let mut right_order = 0usize;
+
+        if next1 != UNK_ID && next1 != END_ID {
+            let (r1_score, r1_order) = self.score_candidate_with_order(next1, prev2, prev1, word);
+            log_prob += r1_score.max(1e-12).ln();
+            right_order = right_order.max(r1_order);
+        }
+
+        if next2 != UNK_ID && next2 != END_ID {
+            let (r2_score, r2_order) = self.score_candidate_with_order(next2, prev1, word, next1);
+            log_prob += r2_score.max(1e-12).ln();
+            right_order = right_order.max(r2_order);
+        }
+
+        (log_prob, left_order, right_order)
+    }
+
     /// Decompress a Yumon Talk / Kilo Talk token sequence into natural English using beam search.
     pub fn decompress_tokens<V: DecompressorVocab>(
         &self,

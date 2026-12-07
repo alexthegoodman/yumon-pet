@@ -475,6 +475,142 @@ where
     Ok(total)
 }
 
+/// Stream full `Sample` records from a cache file without loading the entire dataset into RAM.
+pub fn stream_samples_lenient<F>(
+    path: &Path,
+    limit: Option<usize>,
+    mut callback: F,
+) -> Result<CacheMetadata>
+where
+    F: FnMut(Sample) -> Result<()>,
+{
+    let mut file =
+        File::open(path).with_context(|| format!("opening sample cache {}", path.display()))?;
+    let metadata = read_header(&mut file)?;
+    let decoder = zstd::stream::read::Decoder::new(file)?;
+    let mut reader = BufReader::with_capacity(BUFFER_SIZE, decoder);
+    let total = match limit {
+        Some(lim) => lim.min(metadata.samples),
+        None => metadata.samples,
+    };
+    for index in 0..total {
+        let stored: StoredSample = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_little_endian()
+            .with_limit(64 << 20)
+            .deserialize_from(&mut reader)
+            .with_context(|| format!("reading cached sample {index}"))?;
+        if let Some(sample) = stored.into_sample(metadata.max_seq_len) {
+            callback(sample)?;
+        }
+    }
+    Ok(metadata)
+}
+
+/// Streaming writer for large sample caches so datasets do not need to be materialized in RAM.
+pub struct StreamingCacheWriter {
+    path: PathBuf,
+    temporary: TemporaryFile,
+    metadata: CacheMetadata,
+    max_seq_len: usize,
+    vocab_size: usize,
+    writer: BufWriter<zstd::stream::write::Encoder<'static, File>>,
+    written: usize,
+}
+
+impl StreamingCacheWriter {
+    pub fn create(
+        path: &Path,
+        tokenizer: &TokenizerKind,
+        stage: TrainingStage,
+        max_seq_len: usize,
+        seed: u64,
+        expected_samples: usize,
+        objective: CacheObjective,
+        order: Option<&str>,
+    ) -> Result<Self> {
+        ensure!(max_seq_len >= 2, "context length must be at least 2");
+        ensure!(expected_samples > 0, "refusing to cache an empty training dataset");
+        ensure!(
+            objective != CacheObjective::RawCode,
+            "StreamingCacheWriter does not support RawCode corpus digest"
+        );
+        ensure!(
+            !path.exists(),
+            "{} already exists; choose a new output path",
+            path.display()
+        );
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let temporary = TemporaryFile(parent.join(format!(".samples-{}.tmp", uuid::Uuid::new_v4())));
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&temporary.0)?;
+        let metadata = CacheMetadata {
+            version: FORMAT_VERSION,
+            objective,
+            corpus_sha256: None,
+            preparation: Some(preparation_tag(objective).to_owned()),
+            stage,
+            max_seq_len,
+            tokenizer_sha256: tokenizer_fingerprint(tokenizer)?,
+            samples: expected_samples,
+            seed,
+            order: order.map(str::to_owned),
+        };
+        let header = serde_json::to_vec(&metadata)?;
+        file.write_all(MAGIC)?;
+        file.write_all(&u32::try_from(header.len())?.to_le_bytes())?;
+        file.write_all(&header)?;
+        let mut encoder = zstd::stream::write::Encoder::new(file, 1)?;
+        encoder.include_checksum(true)?;
+        let writer = BufWriter::with_capacity(BUFFER_SIZE, encoder);
+        Ok(Self {
+            path: path.to_path_buf(),
+            temporary,
+            metadata,
+            max_seq_len,
+            vocab_size: tokenizer.vocab_size(),
+            writer,
+            written: 0,
+        })
+    }
+
+    pub fn write_sample(&mut self, sample: &Sample) -> Result<()> {
+        validate_sample(sample, self.max_seq_len, self.vocab_size)
+            .with_context(|| format!("sample {}", self.written))?;
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_little_endian()
+            .serialize_into(&mut self.writer, &StoredSample::from_sample(sample)?)?;
+        self.written += 1;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<CacheMetadata> {
+        ensure!(
+            self.written == self.metadata.samples,
+            "streamed {} samples, expected {}",
+            self.written,
+            self.metadata.samples
+        );
+        let encoder = self
+            .writer
+            .into_inner()
+            .map_err(|e| anyhow::anyhow!("flushing sample cache: {e}"))?;
+        let file = encoder.finish()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&self.temporary.0, &self.path)
+            .with_context(|| format!("publishing {}", self.path.display()))?;
+        Ok(self.metadata)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
