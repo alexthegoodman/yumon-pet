@@ -48,12 +48,11 @@ use crate::brain::{
 //
 // Both training backends are plain CubeBackend (no burn-fusion) so the custom
 // flash attention op in flash_attn/backend.rs applies, and use Burn's
-// BalancedCheckpointing: memory-bound ops (elementwise, norms, activations,
-// reshapes) are recomputed during backward instead of stored.
+// NoCheckpointing for compute throughput, we can afford more (V)RAM generally
 #[cfg(not(all(feature = "cuda", any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop"))))))]
 pub type TrainBackend = burn::backend::Autodiff<
     burn_cubecl::CubeBackend<cubecl::wgpu::WgpuRuntime, f32, i32, u32>,
-    burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing,
+    burn::backend::autodiff::checkpoint::strategy::NoCheckpointing,
 >;
 #[cfg(not(all(feature = "cuda", any(feature = "cuda-training", all(target_os = "linux", not(feature = "desktop"))))))]
 pub type TrainRuntime = cubecl::wgpu::WgpuRuntime;
@@ -73,12 +72,12 @@ pub type TrainRuntime = CudaTrainRuntime;
 #[cfg(feature = "cuda")]
 pub type CudaTrainBackend = burn::backend::Autodiff<
     burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime, f32, i32, u32>,
-    burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing,
+    burn::backend::autodiff::checkpoint::strategy::NoCheckpointing,
 >;
 #[cfg(feature = "cuda")]
 pub type CudaBf16TrainBackend = burn::backend::Autodiff<
     burn_cubecl::CubeBackend<cubecl::cuda::CudaRuntime, burn::tensor::bf16, i32, u32>,
-    burn::backend::autodiff::checkpoint::strategy::BalancedCheckpointing,
+    burn::backend::autodiff::checkpoint::strategy::NoCheckpointing,
 >;
 #[cfg(feature = "cuda")]
 pub type CudaTrainRuntime = cubecl::cuda::CudaRuntime;
