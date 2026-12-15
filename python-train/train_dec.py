@@ -142,7 +142,7 @@ def main():
         code_cfg = json.load(f)
     if code_cfg.get("curriculum") or code_cfg.get("docs") or code_cfg.get("blt"):
         raise SystemExit("curriculum/docs/blt configs are not ported; use a full Pet text cache config")
-    for key in ("adaptive_loss", "adaptive_depth", "optimizer", "init_checkpoint", "dca"):
+    for key in ("adaptive_loss", "adaptive_depth", "optimizer", "init_checkpoint"):
         if code_cfg.get(key):
             raise SystemExit(f"config key {key!r} is not ported")
     cfg = DecConfig.from_code_config(code_cfg)
@@ -227,7 +227,8 @@ def main():
         for batch in range(batch, steps_per_epoch):
             if args.max_steps and step >= args.max_steps:
                 break
-            lr = first_lr + (last_lr - first_lr) * (step / total_steps)
+            progress = step / total_steps
+            lr = first_lr + (last_lr - first_lr) * progress
             for group in opt.param_groups:
                 group["lr"] = lr
             ids, tgt, sup = build_batch(cache, order[batch * batch_size:(batch + 1) * batch_size], sep, cfg.max_seq_len)
@@ -237,7 +238,7 @@ def main():
             ids = torch.from_numpy(ids).to(device, non_blocking=True)
             tgt = torch.from_numpy(tgt).to(device, non_blocking=True)
             with amp():
-                logits, aux = fwd(ids)
+                logits, aux = fwd(ids, progress=progress)
             flat = logits.reshape(-1, logits.shape[-1])
             ce = F.cross_entropy(flat, tgt.reshape(-1), ignore_index=PAD)
             opt.zero_grad(set_to_none=True)

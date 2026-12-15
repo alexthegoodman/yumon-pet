@@ -33,8 +33,9 @@ PARITY_PROMPTS = [
 
 def burn_state(sd: dict, cfg: DecConfig) -> dict:
     """PyTorch names -> YumonDecBrain paths. JL maps: only the ffn site is ported, so
-    jl[i] is block from_layer + i. N-Grammer: ngram[i] is the i-th configured layer."""
+    jl[i] is block from_layer + i. N-Grammer / Engram: [i] is the i-th configured layer."""
     ngram_index = {str(l): i for i, l in enumerate(cfg.ngram.layers)} if cfg.ngram else {}
+    engram_index = {str(l): i for i, l in enumerate(cfg.engram.layers)} if cfg.engram else {}
     out = {}
     for name, t in sd.items():
         parts = name.split(".")
@@ -44,6 +45,8 @@ def burn_state(sd: dict, cfg: DecConfig) -> dict:
             name = ".".join(["attn_gates", parts[1]] + parts[3:])
         elif parts[0] == "ngram":
             name = ".".join(["ngram", str(ngram_index[parts[1]])] + parts[2:])
+        elif parts[0] == "engram":
+            name = ".".join(["engram", str(engram_index[parts[1]])] + parts[2:])
         out[name] = t.detach().float().contiguous()
     return out
 
@@ -74,9 +77,21 @@ def metadata(run: dict, cfg: DecConfig, directory: str) -> dict:
     if cfg.token_embed_dim is not None:
         m["token_embed_dim"] = cfg.token_embed_dim
     if cfg.ngram:
-        m["ngram"] = dict(cfg.ngram.__dict__)
+        m["ngram"] = {k: v for k, v in cfg.ngram.__dict__.items() if v is not None}
     if cfg.gated_attention != "none":
         m["gated_attention"] = cfg.gated_attention
+    if cfg.attention != "flash":
+        m["attention"] = cfg.attention
+    if cfg.engram:
+        eg = dict(cfg.engram.__dict__)
+        eg["som"] = [dict(s.__dict__) for s in cfg.engram.som]
+        if not eg["som"]:
+            del eg["som"]
+        m["engram"] = eg
+    if cfg.loop:
+        m["loop"] = dict(cfg.loop.__dict__)
+    if cfg.dca:
+        m["dca"] = dict(cfg.dca.__dict__)
     return m
 
 

@@ -6,7 +6,10 @@ import numpy as np
 import torch
 
 from dec_data import Cache, PAD, build_batch
-from dec_model import DecConfig, NgramConfig, YumonDec, apply_rope, rope_tables
+from dec_model import (
+    DcaConfig, DecConfig, EngramConfig, LoopConfig, NgramConfig, SomGrid, SomKey,
+    YumonDec, apply_rope, rope_tables,
+)
 
 
 def tiny_config(**kw) -> DecConfig:
@@ -82,6 +85,65 @@ def test_training_step_reduces_loss():
     assert losses[-1] < losses[0] - 1.0
     blocks = [b for b in model.blocks]
     assert not any(b.jl.requires_grad for b in blocks), "JL maps must stay frozen"
+
+
+def seekbird_tiny_config() -> DecConfig:
+    return DecConfig(
+        vocab_size=97, embed_dim=32, n_layers=6, attn_heads=4, ff_dim=48, max_seq_len=40,
+        token_embed_dim=16, tie_embeddings=True, attention="selective",
+        gated_attention="elementwise",
+        ngram=NgramConfig(layers=[1], num_clusters=16, heads=4, loss_weight=0.25, seed=1,
+                          torus=[4, 4], sigma=[2.0, 0.5], sigma_until=0.25),
+        engram=EngramConfig(layers=[2], max_ngram=4, heads=2, head_dim=8, table_rows=64,
+                            kernel=4, seed=0, som=[SomKey(order=3, coarsen=2)]),
+        loop=LoopConfig(core=[3, 5], passes=3, inject="none"),
+        dca=DcaConfig(k=4, prelude=True),
+        dropout=0.0,
+    )
+
+
+def test_seekbird_config_and_causal_batch_invariant():
+    import json, os
+    cfg_path = os.path.join(os.path.dirname(__file__), "..", "configs", "decoder-base", "yumon-seekbird-selective.json")
+    with open(cfg_path) as f:
+        full_cfg = DecConfig.from_code_config(json.load(f))
+    assert full_cfg.attention == "selective"
+    assert full_cfg.ngram and full_cfg.ngram.torus == [8, 8]
+    assert full_cfg.engram and len(full_cfg.engram.som) == 2
+    assert full_cfg.loop and full_cfg.loop.core == [3, 5] and full_cfg.loop.passes == 3
+    assert full_cfg.dca and full_cfg.dca.k == 4 and full_cfg.dca.prelude
+
+    torch.manual_seed(0)
+    model = YumonDec(seekbird_tiny_config()).eval()
+    tokens = torch.randint(3, 97, (4, 32))
+    with torch.no_grad():
+        full, _ = model(tokens)
+        for r in range(4):
+            alone, _ = model(tokens[r:r + 1])
+            assert torch.allclose(alone[0], full[r], atol=1e-5), f"row {r} differs alone"
+        later = tokens.clone()
+        later[:, 16:] = torch.randint(3, 97, (4, 16))
+        changed, _ = model(later)
+        assert torch.allclose(changed[:, :16], full[:, :16], atol=1e-5), "later tokens changed earlier logits"
+        assert not torch.allclose(changed[:, 16:], full[:, 16:]), "test change had no effect"
+
+
+def test_seekbird_training_and_som_schedule():
+    torch.manual_seed(0)
+    model = YumonDec(seekbird_tiny_config())
+    ng = model.ngram["1"]
+    assert abs(ng.sigma_at(0.0) - 2.0) < 1e-6
+    assert abs(ng.sigma_at(0.25) - 0.5) < 1e-6
+    assert abs(ng.sigma_at(1.0) - 0.5) < 1e-6
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3, eps=1e-7, weight_decay=0.01)
+    tokens = torch.randint(3, 97, (4, 24))
+    losses = []
+    for step in range(25):
+        logits, aux = model(tokens[:, :-1], progress=step / 25.0)
+        loss = torch.nn.functional.cross_entropy(logits.reshape(-1, 97), tokens[:, 1:].reshape(-1))
+        opt.zero_grad(); (loss + aux).backward(); opt.step()
+        losses.append(float(loss.detach()))
+    assert losses[-1] < losses[0] - 0.5
 
 
 if __name__ == "__main__":
