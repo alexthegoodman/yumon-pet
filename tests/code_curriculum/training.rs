@@ -93,6 +93,7 @@ fn code_curriculum_gpu_all_architectures_resume_and_causal_targets() -> Result<(
             ngram: None,
             gated_attention: Default::default(),
             mlp_kind: Default::default(),
+            attention: Default::default(),
             engram: None,
             looped: None,
             dca: None,

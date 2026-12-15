@@ -67,6 +67,7 @@ mod loading;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod loading_tests;
 pub mod flash_attn;
+pub mod selective_attn;
 pub mod classic_attn;
 pub mod sentiment;
 pub mod chats;

@@ -168,6 +168,7 @@ fn main() -> Result<()> {
         "ngram": config.ngram.as_ref().map(|n| json!({"layers": n.layers, "num_clusters": n.num_clusters, "heads": n.heads, "torus": n.torus})),
         "gated_attention": config.gated_attention,
         "mlp_kind": config.mlp_kind,
+        "attention": config.attention,
         "engram": engram_json,
         "loop": config.looped,
         "dca": config.dca,

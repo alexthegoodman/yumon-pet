@@ -17,7 +17,7 @@ use rand::SeedableRng;
 use crate::{brain::{PAD_TOKEN, bpe::{BpeTokenizer, CL_ID, CR_ID, TokenizerKind}, chart::{TrainingState}, loader::{DataLoader, FileKind}, samples::{TrainingStage, WorldContext, prepare_paired_samples_split, prepare_paired_samples_split_sep}}, vision::{CIFAR_CLASSES, EMOTE_CLASSES, EMOTE_NAMES}};
 
 use crate::brain::{
-    decoder_model::{AttnGate, DecMetadata, MlpKind, YumonDecBrain, YumonDecBrainConfig},
+    decoder_model::{AttnGate, AttnKind, DecMetadata, MlpKind, YumonDecBrain, YumonDecBrainConfig},
     flash_attn::backend::FlashAttention,
 };
 
@@ -278,6 +278,8 @@ pub struct RunConfig {
     pub gated_attention: AttnGate,
     /// Decoder-only block MLP.
     pub mlp_kind: MlpKind,
+    /// Decoder-only attention variant (flash or selective).
+    pub attention: AttnKind,
     /// Decoder-only Engram layers (brain::engram).
     pub engram: Option<crate::brain::engram::EngramConfig>,
     /// Decoder-only looped core (brain::looped).
@@ -719,7 +721,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
                 .with_embed_dim(config.embed_dim).with_n_layers(config.n_layers).with_attn_heads(config.attn_heads)
                 .with_ff_dim(config.ff_dim).with_max_seq_len(config.max_seq_len).with_jl(config.jl.clone())
                 .with_ngram(config.ngram.clone()).with_gated_attention(config.gated_attention)
-                .with_mlp_kind(config.mlp_kind).with_engram(config.engram.clone()).with_looped(config.looped.clone())
+                .with_mlp_kind(config.mlp_kind).with_attention(config.attention).with_engram(config.engram.clone()).with_looped(config.looped.clone())
                 .with_dca(config.dca.clone()).with_tie_embeddings(config.tie_embeddings)
                 .with_token_embed_dim(config.token_embed_dim.filter(|&d| d != config.embed_dim));
             println!("Decoder-only: {:.2}M parameters ({:.2}M Engram, {:.3}M DCA), {} block applications.",
@@ -783,6 +785,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
                 + &config.dca.as_ref().map_or(String::new(), |d| d.tag())
                 + config.gated_attention.tag()
                 + config.mlp_kind.tag()
+                + config.attention.tag()
                 + if config.tie_embeddings { "_tied" } else { "" },
             embed_dim: config.embed_dim, hidden_units: config.embed_dim,
             n_layers: config.n_layers, attn_heads: config.attn_heads, ff_dim: config.ff_dim,
@@ -811,6 +814,7 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
             ngram: config.ngram.clone(),
             gated_attention: config.gated_attention,
             mlp_kind: config.mlp_kind,
+            attention: config.attention,
             engram: config.engram.clone(),
             looped: config.looped.clone(),
             dca: config.dca.clone(),
@@ -832,12 +836,13 @@ pub fn run_code(config: &crate::brain::code_corpus::CodeConfig, check_only: bool
         }
         let device = <TrainBackend as Backend>::Device::default();
         if config.adaptive_loss.is_some() || config.jl.is_some() || config.ngram.is_some() || !config.gated_attention.is_none()
-            || !config.mlp_kind.is_swiglu()
+            || !config.mlp_kind.is_swiglu() || !config.attention.is_flash()
             || config.engram.is_some() || config.looped.is_some() || config.dca.is_some() {
             // Adaptive-loss and JL experiment arms must share initialization and dropout streams.
             <TrainBackend as Backend>::seed(&device, config.seed);
         }
-        println!("Training precision: FP32; Flash Attention + BalancedCheckpointing.");
+        let attn_label = if config.attention.is_flash() { "Flash Attention" } else { "Selective Attention" };
+        println!("Training precision: FP32; {attn_label} + BalancedCheckpointing.");
         match architecture {
             Architecture::Moe { .. } => train_causal_lm::<YumonMoeBrain<TrainBackend>>(
                 &run, &run_dir, &tokenizer, &HashMap::new(), &prompts, &device, Some(prepared))?,
@@ -1729,13 +1734,16 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
             .with_ngram(run_cfg.ngram.clone())
             .with_gated_attention(run_cfg.gated_attention)
             .with_mlp_kind(run_cfg.mlp_kind)
+            .with_attention(run_cfg.attention)
             .with_engram(run_cfg.engram.clone())
             .with_looped(run_cfg.looped.clone())
             .with_dca(run_cfg.dca.clone())
             .with_tie_embeddings(run_cfg.tie_embeddings)
             .with_token_embed_dim(run_cfg.token_embed_dim);
-        println!("Decoder-only: {:.2}M parameters, flash attention, BalancedCheckpointing{}.",
-            config.param_count() as f64 / 1e6, if config.tie_embeddings { ", tied embeddings" } else { "" });
+        println!("Decoder-only: {:.2}M parameters, {} attention, BalancedCheckpointing{}.",
+            config.param_count() as f64 / 1e6,
+            if config.attention.is_flash() { "flash" } else { "selective" },
+            if config.tie_embeddings { ", tied embeddings" } else { "" });
         let table = config.effective_token_embed_dim();
         let head = config.width_at(config.n_layers);
         if table != config.embed_dim || (config.tie_embeddings && table != head) {
@@ -1748,7 +1756,7 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
             && saved.ff_dim == config.ff_dim && saved.n_layers == config.n_layers
             && saved.attn_heads == config.attn_heads
             && saved.jl == config.jl && saved.ngram == config.ngram && saved.token_embed_dim == config.token_embed_dim
-            && saved.gated_attention == config.gated_attention && saved.mlp_kind == config.mlp_kind
+            && saved.gated_attention == config.gated_attention && saved.mlp_kind == config.mlp_kind && saved.attention == config.attention
             && saved.engram == config.engram && saved.looped == config.looped;
         let same = |saved: &YumonDecBrainConfig| same_weights(saved) && saved.dca == config.dca
             && saved.max_seq_len == config.max_seq_len;
@@ -1860,6 +1868,7 @@ impl CausalLmTrain for YumonDecBrain<TrainBackend> {
             ngram:          self.config.ngram.clone(),
             gated_attention: self.config.gated_attention,
             mlp_kind:       self.config.mlp_kind,
+            attention:      self.config.attention,
             engram:         self.config.engram.clone(),
             looped:         self.config.looped.clone(),
             dca:            self.config.dca.clone(),
@@ -2845,6 +2854,7 @@ fn generate_run_configs(batch_size_option: usize, architecture: Architecture) ->
                                     ngram: None,
                                     gated_attention: AttnGate::None,
                                     mlp_kind: MlpKind::Swiglu,
+                                    attention: AttnKind::Flash,
                                     engram: None,
                                     looped: None,
                                     dca: None,

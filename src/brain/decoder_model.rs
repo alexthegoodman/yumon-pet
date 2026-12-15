@@ -20,6 +20,7 @@ use super::{
     bpe::{BpeTokenizer, TokenizerKind},
     fixer::fix_json_syntax,
     flash_attn::backend::{FlashAttention, causal_flash_attention},
+    selective_attn::{causal_selective_attention, causal_selective_attention_with_state},
     jl::{JlProjection, JlSet, JlSite},
     ngrammer::{NgramConfig, NgramLayer, Som},
     engram::{EngramConfig, EngramLayer, EngramState},
@@ -62,6 +63,8 @@ struct BlockMaps<'a, B: Backend> {
     gate: Option<&'a Linear<B>>,
     /// Runs in place of the block's SwiGLU `mlp` (config.mlp_kind = relu2).
     relu2: Option<&'a Relu2Mlp<B>>,
+    /// Attention variant (config.attention).
+    attn_kind: AttnKind,
 }
 
 /// Gated attention (Qiu et al. 2025, "Gated Attention for Large Language Models"):
@@ -111,6 +114,25 @@ impl MlpKind {
     pub fn parse(spec: &str) -> Result<Self> {
         serde_json::from_value(serde_json::Value::String(spec.to_ascii_lowercase()))
             .map_err(|_| anyhow::anyhow!("mlp must be swiglu or relu2, got {spec:?}"))
+    }
+}
+/// Attention variant: `flash` (causal FlashAttention) or `selective` (arXiv:2410.02703).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttnKind {
+    #[default]
+    Flash,
+    Selective,
+}
+impl AttnKind {
+    pub fn is_flash(&self) -> bool { *self == AttnKind::Flash }
+    /// Run-name suffix.
+    pub fn tag(self) -> &'static str {
+        match self { AttnKind::Flash => "", AttnKind::Selective => "_sel" }
+    }
+    pub fn parse(spec: &str) -> Result<Self> {
+        serde_json::from_value(serde_json::Value::String(spec.to_ascii_lowercase()))
+            .map_err(|_| anyhow::anyhow!("attention must be flash or selective, got {spec:?}"))
     }
 }
 // Manual impls: a derive would require B: Copy.
@@ -247,13 +269,15 @@ pub struct KvCache<B: Backend> {
     ngram_last: Vec<Option<Tensor<B, 2, Int>>>,
     /// Last token ids and conv inputs of each Engram layer.
     engram: Vec<Option<EngramState<B>>>,
+    /// Running cumulative penalty row `F_last` per layer slot for selective attention.
+    selective_f: Vec<Option<Tensor<B, 3>>>,
 }
 impl<B: Backend> KvCache<B> {
     pub fn new(layers: usize, max_seq_len: usize, head_dim: usize, device: &B::Device) -> Self {
-        Self { layers: (0..layers).map(|_| None).collect(), len: 0, rope: RopeTables::new(max_seq_len, head_dim, device), narrow_rope: None, ngram_last: Vec::new(), engram: Vec::new() }
+        Self { layers: (0..layers).map(|_| None).collect(), len: 0, rope: RopeTables::new(max_seq_len, head_dim, device), narrow_rope: None, ngram_last: Vec::new(), engram: Vec::new(), selective_f: (0..layers).map(|_| None).collect() }
     }
     pub fn new_mrope(layers: usize, coords: &[Vec<(f32, f32, f32)>], head_dim: usize, device: &B::Device) -> Self {
-        Self { layers: (0..layers).map(|_| None).collect(), len: 0, rope: RopeTables::new_mrope(coords, head_dim, device), narrow_rope: None, ngram_last: Vec::new(), engram: Vec::new() }
+        Self { layers: (0..layers).map(|_| None).collect(), len: 0, rope: RopeTables::new_mrope(coords, head_dim, device), narrow_rope: None, ngram_last: Vec::new(), engram: Vec::new(), selective_f: (0..layers).map(|_| None).collect() }
     }
     pub(super) fn with_narrow_rope(mut self, rope: RopeTables<B>) -> Self {
         self.narrow_rope = Some(rope);
@@ -265,6 +289,10 @@ impl<B: Backend> KvCache<B> {
         self.narrow_rope.as_ref().map(|r| r.slice(self.len, len))
     }
     pub(super) fn layer(&mut self, layer: usize) -> &mut KvSlot<B> { &mut self.layers[layer] }
+    pub(super) fn slots(&mut self, layer: usize) -> (&mut KvSlot<B>, &mut Option<Tensor<B, 3>>) {
+        if self.selective_f.len() <= layer { self.selective_f.resize_with(layer + 1, || None); }
+        (&mut self.layers[layer], &mut self.selective_f[layer])
+    }
     fn ngram_slot(&mut self, index: usize) -> &mut Option<Tensor<B, 2, Int>> {
         if self.ngram_last.len() <= index { self.ngram_last.resize_with(index + 1, || None); }
         &mut self.ngram_last[index]
@@ -320,6 +348,54 @@ pub(super) fn cached_attention<B: FlashAttention>(
     // Row g * t + i is query head g of the group at position start + i.
     let q = q.reshape([1, kv_heads, groups * t, dim]).cast(FloatDType::F32);
     let mut scores = q.matmul(k.cast(FloatDType::F32).swap_dims(2, 3)) / (dim as f64).sqrt();
+    if t > 1 {
+        let future: Vec<bool> = (0..groups * t).flat_map(|r| (0..len).map(move |c| c > start + r % t)).collect();
+        let future = Tensor::<B, 2, Bool>::from_data(TensorData::new(future, [groups * t, len]), &device);
+        scores = scores.mask_fill(future.unsqueeze::<4>(), -1e9);
+    }
+    softmax(scores, 3).matmul(v.cast(FloatDType::F32)).cast(dtype).reshape([1, heads, t, dim])
+}
+
+/// Cached causal selective attention (arXiv:2410.02703) using `f_slot` to carry the
+/// running cumulative penalty row `F_last: [1, 1, cached_len]` across decode steps.
+pub(super) fn cached_selective_attention<B: Backend>(
+    q: Tensor<B, 4>,
+    k: Tensor<B, 4>,
+    v: Tensor<B, 4>,
+    slot: &mut KvSlot<B>,
+    f_slot: &mut Option<Tensor<B, 3>>,
+) -> Tensor<B, 4> {
+    let [batch, heads, t, dim] = q.dims();
+    assert_eq!(batch, 1, "KV-cached attention decodes one sequence");
+    let kv_heads = k.dims()[1];
+    let groups = heads / kv_heads;
+    let (k, v, start) = append_kv(slot, k, v);
+    if start == 0 {
+        let (out, f_last) = causal_selective_attention_with_state(q, repeat_kv(k, groups), repeat_kv(v, groups));
+        *f_slot = Some(f_last);
+        return out;
+    }
+    let len = start + t;
+    let dtype = q.dtype();
+    let device = q.device();
+    let q_f32 = q.reshape([1, kv_heads, groups * t, dim]).cast(FloatDType::F32);
+    let mut scores = q_f32.matmul(k.cast(FloatDType::F32).swap_dims(2, 3)) / (dim as f64).sqrt();
+    let head0 = scores.clone().slice([0..1, 0..1, 0..t, 0..len]).reshape([1, t, len]);
+    let s_keep: Vec<f32> = (0..t)
+        .flat_map(|r| (0..len).map(move |j| if j > 0 && j < start + r { 1.0 } else { 0.0 }))
+        .collect();
+    let s_mask = Tensor::<B, 3>::from_data(TensorData::new(s_keep, [1, t, len]), &device);
+    let s_new = burn::tensor::activation::relu(head0) * s_mask;
+    let f_prev = f_slot.take().expect("selective attention cache missing f_last");
+    let f_prev_padded = Tensor::cat(vec![f_prev, Tensor::zeros([1, 1, t], &device)], 2);
+    let f_new = f_prev_padded + s_new.cumsum(1);
+    *f_slot = Some(f_new.clone().slice([0..1, (t - 1)..t, 0..len]));
+    let f_sub = if groups == 1 {
+        f_new.unsqueeze_dim::<4>(1)
+    } else {
+        f_new.unsqueeze_dim::<4>(1).expand([1, groups, t, len]).reshape([1, 1, groups * t, len])
+    };
+    scores = scores - f_sub;
     if t > 1 {
         let future: Vec<bool> = (0..groups * t).flat_map(|r| (0..len).map(move |c| c > start + r % t)).collect();
         let future = Tensor::<B, 2, Bool>::from_data(TensorData::new(future, [groups * t, len]), &device);
@@ -401,31 +477,43 @@ impl<B: FlashAttention> DecBlock<B> {
     /// residual base is the query mix, and the result is attention + MLP (the block's
     /// new stack entry). `slot` = cached decoding.
     fn forward_dca(&self, [xq, xk, xv]: [Tensor<B, 3>; 3], rope: &RopeTables<B>, maps: BlockMaps<B>,
-        slot: Option<&mut KvSlot<B>>) -> Tensor<B, 3> {
+        slots: Option<(&mut KvSlot<B>, &mut Option<Tensor<B, 3>>)>) -> Tensor<B, 3> {
         let normed = [self.attn_norm.forward(xq.clone()), self.attn_norm.forward(xk), self.attn_norm.forward(xv)];
         let Qkv { q, k, v, gate } = self.qkv_normed(normed, rope, maps);
-        let attn = match slot {
-            Some(slot) => cached_attention(q, k, v, slot),
-            None => causal_flash_attention(q, k, v),
+        let attn = match (slots, maps.attn_kind) {
+            (Some((slot, _)), AttnKind::Flash) => cached_attention(q, k, v, slot),
+            (Some((slot, f_slot)), AttnKind::Selective) => cached_selective_attention(q, k, v, slot, f_slot),
+            (None, AttnKind::Flash) => causal_flash_attention(q, k, v),
+            (None, AttnKind::Selective) => causal_selective_attention(q, k, v),
         };
         let (_, attn, _, mlp_out) = self.attend_mlp(xq, attn, gate, maps, None);
         attn + mlp_out
     }
-    fn forward_cached(&self, x: Tensor<B, 3>, rope: &RopeTables<B>, maps: BlockMaps<B>, slot: &mut KvSlot<B>) -> Tensor<B, 3> {
+    fn forward_cached(&self, x: Tensor<B, 3>, rope: &RopeTables<B>, maps: BlockMaps<B>,
+        slot: &mut KvSlot<B>, f_slot: &mut Option<Tensor<B, 3>>) -> Tensor<B, 3> {
         let Qkv { q, k, v, gate } = self.qkv(&x, rope, maps);
-        self.finish(x, cached_attention(q, k, v, slot), gate, maps, None).0
+        let attn = match maps.attn_kind {
+            AttnKind::Flash => cached_attention(q, k, v, slot),
+            AttnKind::Selective => cached_selective_attention(q, k, v, slot, f_slot),
+        };
+        self.finish(x, attn, gate, maps, None).0
     }
     fn forward(&self, x: Tensor<B, 3>, rope: &RopeTables<B>, maps: BlockMaps<B>) -> Tensor<B, 3> {
         let Qkv { q, k, v, gate } = self.qkv(&x, rope, maps);
-        self.finish(x, causal_flash_attention(q, k, v), gate, maps, None).0
+        let attn = match maps.attn_kind {
+            AttnKind::Flash => causal_flash_attention(q, k, v),
+            AttnKind::Selective => causal_selective_attention(q, k, v),
+        };
+        self.finish(x, attn, gate, maps, None).0
     }
     /// Causal block with no JL maps (used by blt.rs).
     pub(crate) fn forward_plain(&self, x: Tensor<B, 3>, rope: &RopeTables<B>) -> Tensor<B, 3> {
-        self.forward(x, rope, BlockMaps { attention: None, ffn: None, gate: None, relu2: None })
+        self.forward(x, rope, BlockMaps { attention: None, ffn: None, gate: None, relu2: None, attn_kind: AttnKind::Flash })
     }
     /// `forward_plain` for new positions after those cached in `slot` (used by blt.rs).
     pub(crate) fn forward_cached_plain(&self, x: Tensor<B, 3>, rope: &RopeTables<B>, slot: &mut KvSlot<B>) -> Tensor<B, 3> {
-        self.forward_cached(x, rope, BlockMaps { attention: None, ffn: None, gate: None, relu2: None }, slot)
+        let mut unused = None;
+        self.forward_cached(x, rope, BlockMaps { attention: None, ffn: None, gate: None, relu2: None, attn_kind: AttnKind::Flash }, slot, &mut unused)
     }
 }
 
@@ -480,7 +568,11 @@ impl<B: FlashAttention> DecBlock<B> {
     fn forward_probe(&self, x: Tensor<B, 3>, rope: &RopeTables<B>, maps: BlockMaps<B>, mlp: Option<&WirMlp<B>>)
         -> (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 3>) {
         let Qkv { q, k, v, gate } = self.qkv(&x, rope, maps);
-        self.finish(x, causal_flash_attention(q, k, v), gate, maps, mlp)
+        let attn = match maps.attn_kind {
+            AttnKind::Flash => causal_flash_attention(q, k, v),
+            AttnKind::Selective => causal_selective_attention(q, k, v),
+        };
+        self.finish(x, attn, gate, maps, mlp)
     }
 }
 
@@ -737,6 +829,9 @@ pub struct YumonDecBrainConfig {
     /// Block MLP (`MlpKind`).
     #[config(default = "MlpKind::Swiglu")]
     pub mlp_kind: MlpKind,
+    /// Attention variant (`AttnKind`): `flash` (default) or `selective`.
+    #[config(default = "AttnKind::Flash")]
+    pub attention: AttnKind,
     /// Engram layers (engram.rs).
     #[config(default = "None")]
     pub engram: Option<EngramConfig>,
@@ -1249,7 +1344,10 @@ impl<B: FlashAttention> YumonDecBrain<B> {
                     let x = self.loop_entry(step, x, &mut prelude);
                     Stream::Plain(match &mut *pass {
                         Pass::Full { .. } => block.forward(x, rope, maps),
-                        Pass::Cached(cache) => block.forward_cached(x, rope, maps, cache.layer(step.slot)),
+                        Pass::Cached(cache) => {
+                            let (slot, f_slot) = cache.slots(step.slot);
+                            block.forward_cached(x, rope, maps, slot, f_slot)
+                        }
                     })
                 }
                 Stream::Dca(mut stack) => {
@@ -1261,7 +1359,7 @@ impl<B: FlashAttention> YumonDecBrain<B> {
                     let inputs = [mix(0), mix(1), mix(2)];
                     stack.push(match &mut *pass {
                         Pass::Full { .. } => block.forward_dca(inputs, rope, maps, None),
-                        Pass::Cached(cache) => block.forward_dca(inputs, rope, maps, Some(cache.layer(step.slot))),
+                        Pass::Cached(cache) => block.forward_dca(inputs, rope, maps, Some(cache.slots(step.slot))),
                     });
                     Stream::Dca(stack)
                 }
@@ -1312,6 +1410,7 @@ impl<B: FlashAttention> YumonDecBrain<B> {
             ffn: map(JlSite::Ffn, residual + attention),
             gate: self.attn_gates.get(layer),
             relu2: self.relu2_mlps.get(layer),
+            attn_kind: self.config.attention,
         }
     }
     /// Applies the residual JL map when it sits before block `layer`
@@ -1495,6 +1594,8 @@ pub struct DecMetadata {
     pub gated_attention: AttnGate,
     #[serde(default, skip_serializing_if = "MlpKind::is_swiglu")]
     pub mlp_kind: MlpKind,
+    #[serde(default, skip_serializing_if = "AttnKind::is_flash")]
+    pub attention: AttnKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engram: Option<EngramConfig>,
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
@@ -1520,6 +1621,7 @@ impl DecMetadata {
             ngram: self.ngram.clone(),
             gated_attention: self.gated_attention,
             mlp_kind: self.mlp_kind,
+            attention: self.attention,
             engram: self.engram.clone(),
             looped: self.looped.clone(),
             dca: self.dca.clone(),
@@ -2069,6 +2171,7 @@ mod tests {
             ngram: None,
             gated_attention: AttnGate::None,
             mlp_kind: MlpKind::Swiglu,
+            attention: AttnKind::Flash,
             engram: None,
             looped: None,
             dca: None,
@@ -2930,5 +3033,139 @@ mod tests {
 
         // Horizontal and vertical 1-step displacements have exact rotational symmetry
         assert!((dot_h - dot_v).abs() < 1e-5, "M-RoPE horizontal ({dot_h}) and vertical ({dot_v}) dot products should match");
+    }
+
+    #[test]
+    fn selective_attention_causal_and_bos_invariance() {
+        let device = Default::default();
+        let (batch, heads, seq, dim) = (1, 3, 6, 8);
+        let q = Tensor::<Inner, 4>::random([batch, heads, seq, dim], Distribution::Normal(0.0, 1.0), &device);
+        let k = Tensor::<Inner, 4>::random([batch, heads, seq, dim], Distribution::Normal(0.0, 1.0), &device);
+        let v = Tensor::<Inner, 4>::random([batch, heads, seq, dim], Distribution::Normal(0.0, 1.0), &device);
+        let out = causal_selective_attention(q.clone(), k.clone(), v.clone());
+        assert_eq!(out.dims(), [batch, heads, seq, dim]);
+
+        // Changing tokens at positions >= 3 must not affect outputs at positions 0..3.
+        let k2 = Tensor::cat(vec![
+            k.clone().slice([0..batch, 0..heads, 0..3, 0..dim]),
+            Tensor::<Inner, 4>::random([batch, heads, 3, dim], Distribution::Normal(0.0, 2.0), &device),
+        ], 2);
+        let v2 = Tensor::cat(vec![
+            v.clone().slice([0..batch, 0..heads, 0..3, 0..dim]),
+            Tensor::<Inner, 4>::random([batch, heads, 3, dim], Distribution::Normal(0.0, 2.0), &device),
+        ], 2);
+        let out2 = causal_selective_attention(q, k2, v2);
+        assert_close(
+            values(out.slice([0..batch, 0..heads, 0..3, 0..dim])),
+            values(out2.slice([0..batch, 0..heads, 0..3, 0..dim])),
+            1e-5,
+            "selective causality",
+        );
+
+        // BOS (column 0) is never penalized: if head 0 scores column 0 huge and all other keys 0,
+        // the output for positions > 0 should still match standard causal attention on a 2-token prefix.
+        let mut q_bos = vec![0.0f32; heads * seq * dim];
+        let mut k_bos = vec![0.0f32; heads * seq * dim];
+        let mut v_bos = vec![0.0f32; heads * seq * dim];
+        for i in 0..seq {
+            q_bos[i * dim] = 5.0; // head 0 query
+            v_bos[i * dim + (i % dim)] = (i + 1) as f32;
+        }
+        k_bos[0] = 5.0; // head 0 key at BOS (j = 0)
+        let t = |data| Tensor::<Inner, 4>::from_data(TensorData::new(data, [1, heads, seq, dim]), &device);
+        let sel_bos = causal_selective_attention(t(q_bos.clone()), t(k_bos.clone()), t(v_bos.clone()));
+        let std_bos = naive_causal(t(q_bos), t(k_bos), t(v_bos));
+        assert_close(values(sel_bos), values(std_bos), 1e-5, "BOS never suppressed");
+    }
+
+    #[test]
+    fn selective_attention_gradients_and_checkpointing() {
+        let device = Default::default();
+        let rand = || Tensor::<Balanced, 4>::random([2, 3, 12, 16], Distribution::Normal(0.0, 1.0), &device);
+        let (q, k, v, w) = (rand().require_grad(), rand().require_grad(), rand().require_grad(), rand());
+        let out = causal_selective_attention(q.clone(), k.clone(), v.clone());
+        let grads = (out * w).sum().backward();
+        for (name, g) in [
+            ("dQ", q.grad(&grads).unwrap()),
+            ("dK", k.grad(&grads).unwrap()),
+            ("dV", v.grad(&grads).unwrap()),
+        ] {
+            let vals = values(g);
+            assert!(vals.iter().all(|x| x.is_finite()), "{name} has non-finite values");
+            assert!(vals.iter().any(|x| x.abs() > 1e-6), "{name} is all zeros");
+        }
+    }
+
+    #[test]
+    fn selective_attention_cached_matches_full() {
+        let device = Default::default();
+        let config = tiny_config()
+            .with_max_seq_len(16)
+            .with_n_layers(4)
+            .with_attention(AttnKind::Selective)
+            .with_gated_attention(AttnGate::Elementwise)
+            .with_looped(LoopConfig::parse("2x1-2").unwrap().map(|mut c| { c.inject = looped::LoopInject::None; c }))
+            .with_dca(DcaConfig::parse("2+prelude").unwrap());
+        let model: YumonDecBrain<Inner> = config.init(&device);
+        let ids = [1i32, 4, 5, 6, 7, 8, 9];
+        let full = values(model.forward(Tensor::from_ints([ids], &device)));
+
+        let mut cache = model.new_kv_cache(&device);
+        let mut cached = Vec::new();
+        let mut push = |logits: Tensor<Inner, 3>| {
+            let [_, t, v] = logits.dims();
+            cached.extend(values(logits));
+            assert!(t > 0 && v == 32);
+        };
+        push(model.forward_cached(Tensor::from_ints([[ids[0], ids[1], ids[2]]], &device), &mut cache));
+        push(model.forward_cached(Tensor::from_ints([[ids[3], ids[4]]], &device), &mut cache));
+        for &tok in &ids[5..] {
+            push(model.forward_cached(Tensor::from_ints([[tok]], &device), &mut cache));
+        }
+        assert_close(cached, full, 1e-4, "selective cached vs full");
+    }
+
+    #[test]
+    fn selective_attention_config_and_metadata_roundtrip() {
+        assert_eq!(AttnKind::parse("flash").unwrap(), AttnKind::Flash);
+        assert_eq!(AttnKind::parse("SELECTIVE").unwrap(), AttnKind::Selective);
+        assert!(AttnKind::parse("unknown").is_err());
+
+        let json = serde_json::json!({
+            "vocab_size": 32,
+            "epochs_trained": 1,
+            "final_loss": 1.0,
+            "batch_size": 2,
+            "training_stage": "Language",
+            "dropout_rate": 0.0,
+            "embed_dim": 16,
+            "hidden_units": 16,
+            "n_layers": 2,
+            "attn_heads": 2,
+            "ff_dim": 32,
+            "max_seq_len": 16,
+            "attention": "selective"
+        });
+        let meta: DecMetadata = serde_json::from_value(json).unwrap();
+        assert_eq!(meta.attention, AttnKind::Selective);
+        assert_eq!(meta.config().attention, AttnKind::Selective);
+
+        // Old metadata without `attention` defaults to Flash.
+        let legacy_json = serde_json::json!({
+            "vocab_size": 32,
+            "epochs_trained": 1,
+            "final_loss": 1.0,
+            "batch_size": 2,
+            "training_stage": "Language",
+            "dropout_rate": 0.0,
+            "embed_dim": 16,
+            "hidden_units": 16,
+            "n_layers": 2,
+            "attn_heads": 2,
+            "ff_dim": 32,
+            "max_seq_len": 16
+        });
+        let legacy: DecMetadata = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.attention, AttnKind::Flash);
     }
 }

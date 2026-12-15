@@ -64,6 +64,9 @@ fn main() -> anyhow::Result<()> {
         /// Block MLP arm (docs/RELU2_MLP.md): swiglu | relu2.
         #[arg(long)]
         mlp: Option<String>,
+        /// Attention variant: flash | selective.
+        #[arg(long)]
+        attention: Option<String>,
     }
     let args = Args::parse();
     if args.smoke_test {
@@ -141,6 +144,10 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(spec) = &args.mlp {
         config.mlp_kind = yumon_pet::brain::decoder_model::MlpKind::parse(spec)?;
+        config.validate()?;
+    }
+    if let Some(spec) = &args.attention {
+        config.attention = yumon_pet::brain::decoder_model::AttnKind::parse(spec)?;
         config.validate()?;
     }
     anyhow::ensure!(

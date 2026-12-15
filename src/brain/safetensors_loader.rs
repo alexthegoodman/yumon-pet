@@ -144,6 +144,10 @@ fn parse_config_json(val: &Value) -> Result<YumonDecBrainConfig> {
         Some(s) => MlpKind::parse(s)?,
         None => MlpKind::Swiglu,
     };
+    let attention = match m.get("attention").and_then(|v| v.as_str()) {
+        Some(s) => super::decoder_model::AttnKind::parse(s)?,
+        None => super::decoder_model::AttnKind::Flash,
+    };
 
     let ngram: Option<NgramConfig> = match m.get("ngram") {
         Some(v) if !v.is_null() => Some(serde_json::from_value(v.clone()).context("bad ngram config")?),
@@ -208,6 +212,7 @@ fn parse_config_json(val: &Value) -> Result<YumonDecBrainConfig> {
         .with_ngram(ngram)
         .with_gated_attention(gated_attention)
         .with_mlp_kind(mlp_kind)
+        .with_attention(attention)
         .with_engram(engram)
         .with_looped(looped)
         .with_dca(dca))
