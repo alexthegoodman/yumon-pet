@@ -29,16 +29,15 @@ use yumon_pet::vision::paint_action::{palette_to_rgb, rgb_to_palette};
 pub const UPSCALER_CACHE_MAGIC: &[u8; 8] = b"YUMON_UP";
 pub const UPSCALER_CACHE_VERSION: u32 = 4;
 pub const HEADER_SIZE: usize = 32;
-pub const TARGET_SIZE: usize = 256;
 
 #[derive(Parser, Debug)]
 #[command(about = "Generate domain-matched training cache for Upscaler")]
 struct Args {
-    /// Directory containing 256x256 target images.
+    /// Directory containing target images.
     #[arg(long, default_value = "D:/DiffusionDb/images-256")]
     images_dir: PathBuf,
 
-    /// Output binary cache file. If omitted, defaults to color/gray path based on channels.
+    /// Output binary cache file. If omitted, defaults to color/gray path based on channels and target size.
     #[arg(long)]
     out_file: Option<PathBuf>,
 
@@ -50,6 +49,10 @@ struct Args {
     #[arg(long, default_value_t = 64)]
     scales_from: usize,
 
+    /// Target output resolution to resize ground-truth images to (default 256, e.g. 128 for 2x).
+    #[arg(long, default_value_t = 256)]
+    target_size: usize,
+
     /// Maximum images to process (0 = all).
     #[arg(long, default_value_t = 4096)]
     limit: usize,
@@ -58,11 +61,16 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     let channels = if args.channels == 1 { 1 } else { 3 };
+    let target_size = args.target_size;
     let out_file_path = args.out_file.unwrap_or_else(|| {
-        if channels == 3 {
-            PathBuf::from("training-cache/upscaler_64_color.bin")
+        let suffix = if channels == 3 { "color" } else { "gray" };
+        if target_size == 256 {
+            PathBuf::from(format!("training-cache/upscaler_{}_{}_{}.bin", args.scales_from, suffix, args.limit))
         } else {
-            PathBuf::from("training-cache/upscaler_64_gray.bin")
+            PathBuf::from(format!(
+                "training-cache/upscaler_{}_to_{}_{}_{}.bin",
+                args.scales_from, target_size, suffix, args.limit
+            ))
         }
     });
 
@@ -73,7 +81,7 @@ fn main() -> Result<()> {
     println!("  Output cache file: {}", out_file_path.display());
     println!("  Channels         : {} ({})", channels, if channels == 3 { "RGB Color" } else { "Grayscale" });
     println!("  Scales from      : {}x{}", args.scales_from, args.scales_from);
-    println!("  Target size      : {}x{}", TARGET_SIZE, TARGET_SIZE);
+    println!("  Target size      : {}x{}", target_size, target_size);
 
     if !args.images_dir.exists() {
         anyhow::bail!("Images directory not found: {}", args.images_dir.display());
@@ -113,14 +121,14 @@ fn main() -> Result<()> {
 
     let in_grid = args.scales_from;
     let plane_in = in_grid * in_grid;
-    let plane_256 = TARGET_SIZE * TARGET_SIZE;
+    let plane_target = target_size * target_size;
     let input_len = channels * plane_in;
-    let target_len = channels * plane_256;
+    let target_len = channels * plane_target;
     let record_size = input_len + target_len;
 
     println!("  Record layout ({}):", if channels == 3 { "RGB Color" } else { "Grayscale" });
     println!("    Input tensor : {} channels x {}x{} = {} bytes", channels, in_grid, in_grid, input_len);
-    println!("    Target tensor: {} channels x 256x256 = {} bytes", channels, target_len);
+    println!("    Target tensor: {} channels x {}x{} = {} bytes", channels, target_size, target_size, target_len);
     println!("    Total/record : {} bytes ({:.2} MB for {} records)", record_size, (total * record_size) as f64 / 1e6, total);
 
     // Prepare output file and allocate space
@@ -134,7 +142,7 @@ fn main() -> Result<()> {
     header[12..16].copy_from_slice(&(total as u32).to_le_bytes());
     header[16..20].copy_from_slice(&(record_size as u32).to_le_bytes());
     header[20..24].copy_from_slice(&(in_grid as u32).to_le_bytes());
-    header[24..28].copy_from_slice(&(TARGET_SIZE as u32).to_le_bytes());
+    header[24..28].copy_from_slice(&(target_size as u32).to_le_bytes());
     header[28..32].copy_from_slice(&(channels as u32).to_le_bytes());
     out_file.write_all(&header)?;
 
@@ -170,14 +178,14 @@ fn main() -> Result<()> {
                 let img = image::open(path)?;
 
                 let (input_raw, target_raw) = if channels == 3 {
-                    // 1. Target 256x256 RGB planar CHW
-                    let target_rgb = img.resize_exact(TARGET_SIZE as u32, TARGET_SIZE as u32, FilterType::Triangle).to_rgb8();
+                    // 1. Target RGB planar CHW
+                    let target_rgb = img.resize_exact(target_size as u32, target_size as u32, FilterType::Triangle).to_rgb8();
                     let raw_tgt = target_rgb.into_raw();
                     let mut tgt_chw = vec![0u8; target_len];
-                    for i in 0..plane_256 {
-                        tgt_chw[0 * plane_256 + i] = raw_tgt[i * 3];
-                        tgt_chw[1 * plane_256 + i] = raw_tgt[i * 3 + 1];
-                        tgt_chw[2 * plane_256 + i] = raw_tgt[i * 3 + 2];
+                    for i in 0..plane_target {
+                        tgt_chw[0 * plane_target + i] = raw_tgt[i * 3];
+                        tgt_chw[1 * plane_target + i] = raw_tgt[i * 3 + 1];
+                        tgt_chw[2 * plane_target + i] = raw_tgt[i * 3 + 2];
                     }
 
                     // 2. Downscaled input 64x64 RGB planar CHW quantized with 256-color palette
@@ -197,7 +205,7 @@ fn main() -> Result<()> {
                     (in_chw, tgt_chw)
                 } else {
                     // Grayscale 1-channel
-                    let target_luma = img.to_luma8();
+                    let target_luma = img.resize_exact(target_size as u32, target_size as u32, FilterType::Triangle).to_luma8();
                     let tgt_raw = target_luma.into_raw();
                     let downsampled = img.resize_exact(in_grid as u32, in_grid as u32, FilterType::Triangle).to_luma8();
                     let in_raw = downsampled.into_raw();

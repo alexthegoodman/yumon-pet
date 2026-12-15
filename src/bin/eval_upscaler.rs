@@ -101,6 +101,8 @@ struct CheckpointMetadata {
     #[serde(default)]
     scales_from: Option<usize>,
     #[serde(default)]
+    scales_to: Option<usize>,
+    #[serde(default)]
     codebook: bool,
 }
 
@@ -111,6 +113,7 @@ struct CacheHeaderInfo {
     total_samples: usize,
     record_size: usize,
     input_grid_size: usize,
+    target_size: usize,
     channels: usize,
     input_len: usize,
     target_len: usize,
@@ -141,6 +144,7 @@ fn read_cache_header(cache_path: &PathBuf) -> Result<CacheHeaderInfo> {
         total_samples,
         record_size,
         input_grid_size,
+        target_size,
         channels,
         input_len,
         target_len,
@@ -226,21 +230,22 @@ fn render_triplet_cell(
     x_offset: u32,
     y_offset: u32,
     in_grid: usize,
+    target_size: usize,
     channels: usize,
     in_slice: &[f32],
     pred_slice: &[f32],
     target_slice: &[f32],
 ) {
-    let scale = (TARGET_SIZE / in_grid).max(1);
+    let scale = (target_size / in_grid).max(1);
 
     if channels == 3 {
         let plane_in = in_grid * in_grid;
-        let plane_target = TARGET_SIZE * TARGET_SIZE;
+        let plane_target = target_size * target_size;
 
-        // 1. Input (Nearest-neighbor upscaled to 256x256 RGB)
-        for y in 0..TARGET_SIZE {
+        // 1. Input (Nearest-neighbor upscaled to target_size RGB)
+        for y in 0..target_size {
             let src_y = (y / scale).min(in_grid - 1);
-            for x in 0..TARGET_SIZE {
+            for x in 0..target_size {
                 let src_x = (x / scale).min(in_grid - 1);
                 let p_in = src_y * in_grid + src_x;
                 let r = (((in_slice[0 * plane_in + p_in] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
@@ -251,15 +256,15 @@ fn render_triplet_cell(
         }
 
         // Border line 1
-        for y in 0..TARGET_SIZE {
-            img.put_pixel(x_offset + TARGET_SIZE as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
+        for y in 0..target_size {
+            img.put_pixel(x_offset + target_size as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
         }
 
-        // 2. Model Predicted 256x256 RGB
-        let x_pred_base = x_offset + TARGET_SIZE as u32 + 1;
-        for y in 0..TARGET_SIZE {
-            for x in 0..TARGET_SIZE {
-                let idx = y * TARGET_SIZE + x;
+        // 2. Model Predicted RGB
+        let x_pred_base = x_offset + target_size as u32 + 1;
+        for y in 0..target_size {
+            for x in 0..target_size {
+                let idx = y * target_size + x;
                 let r = (((pred_slice[0 * plane_target + idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                 let g = (((pred_slice[1 * plane_target + idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                 let b = (((pred_slice[2 * plane_target + idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
@@ -268,15 +273,15 @@ fn render_triplet_cell(
         }
 
         // Border line 2
-        for y in 0..TARGET_SIZE {
-            img.put_pixel(x_pred_base + TARGET_SIZE as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
+        for y in 0..target_size {
+            img.put_pixel(x_pred_base + target_size as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
         }
 
-        // 3. Ground Truth 256x256 RGB
-        let x_target_base = x_pred_base + TARGET_SIZE as u32 + 1;
-        for y in 0..TARGET_SIZE {
-            for x in 0..TARGET_SIZE {
-                let idx = y * TARGET_SIZE + x;
+        // 3. Ground Truth RGB
+        let x_target_base = x_pred_base + target_size as u32 + 1;
+        for y in 0..target_size {
+            for x in 0..target_size {
+                let idx = y * target_size + x;
                 let r = (((target_slice[0 * plane_target + idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                 let g = (((target_slice[1 * plane_target + idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                 let b = (((target_slice[2 * plane_target + idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
@@ -284,10 +289,10 @@ fn render_triplet_cell(
             }
         }
     } else {
-        // 1. Input (Nearest-neighbor upscaled to 256x256 Grayscale)
-        for y in 0..TARGET_SIZE {
+        // 1. Input (Nearest-neighbor upscaled to target_size Grayscale)
+        for y in 0..target_size {
             let src_y = (y / scale).min(in_grid - 1);
-            for x in 0..TARGET_SIZE {
+            for x in 0..target_size {
                 let src_x = (x / scale).min(in_grid - 1);
                 let p_in = src_y * in_grid + src_x;
                 let val = (((in_slice[p_in] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
@@ -296,30 +301,30 @@ fn render_triplet_cell(
         }
 
         // Border line 1
-        for y in 0..TARGET_SIZE {
-            img.put_pixel(x_offset + TARGET_SIZE as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
+        for y in 0..target_size {
+            img.put_pixel(x_offset + target_size as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
         }
 
-        // 2. Model Predicted 256x256 Grayscale
-        let x_pred_base = x_offset + TARGET_SIZE as u32 + 1;
-        for y in 0..TARGET_SIZE {
-            for x in 0..TARGET_SIZE {
-                let idx = y * TARGET_SIZE + x;
+        // 2. Model Predicted Grayscale
+        let x_pred_base = x_offset + target_size as u32 + 1;
+        for y in 0..target_size {
+            for x in 0..target_size {
+                let idx = y * target_size + x;
                 let val = (((pred_slice[idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                 img.put_pixel(x_pred_base + x as u32, y_offset + y as u32, image::Rgb([val, val, val]));
             }
         }
 
         // Border line 2
-        for y in 0..TARGET_SIZE {
-            img.put_pixel(x_pred_base + TARGET_SIZE as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
+        for y in 0..target_size {
+            img.put_pixel(x_pred_base + target_size as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
         }
 
-        // 3. Ground Truth 256x256 Grayscale
-        let x_target_base = x_pred_base + TARGET_SIZE as u32 + 1;
-        for y in 0..TARGET_SIZE {
-            for x in 0..TARGET_SIZE {
-                let idx = y * TARGET_SIZE + x;
+        // 3. Ground Truth Grayscale
+        let x_target_base = x_pred_base + target_size as u32 + 1;
+        for y in 0..target_size {
+            for x in 0..target_size {
+                let idx = y * target_size + x;
                 let val = (((target_slice[idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                 img.put_pixel(x_target_base + x as u32, y_offset + y as u32, image::Rgb([val, val, val]));
             }
@@ -350,6 +355,7 @@ fn main() -> Result<()> {
 
     // 1. Read cache header info
     let cache_info = read_cache_header(&cache_path)?;
+    let target_size = cache_info.target_size;
     println!(
         "  Cache Info : {} samples, {}x{}x{} input -> {}x{}x{} target",
         cache_info.total_samples,
@@ -357,8 +363,8 @@ fn main() -> Result<()> {
         cache_info.input_grid_size,
         cache_info.input_grid_size,
         cache_info.channels,
-        TARGET_SIZE,
-        TARGET_SIZE
+        target_size,
+        target_size
     );
 
     // 2. Resolve model path and configuration
@@ -368,6 +374,7 @@ fn main() -> Result<()> {
     let mut in_channels = cache_info.channels;
     let mut out_channels = cache_info.channels;
     let mut scales_from = cache_info.input_grid_size;
+    let mut scales_to = target_size;
 
     if let Some(ref m) = meta_path {
         if m.exists() {
@@ -377,9 +384,10 @@ fn main() -> Result<()> {
                     if meta.in_channels > 0 { in_channels = meta.in_channels; }
                     if meta.out_channels > 0 { out_channels = meta.out_channels; }
                     if let Some(s) = meta.scales_from { scales_from = s; }
+                    if let Some(s) = meta.scales_to { scales_to = s; }
                     println!(
-                        "  Auto-detected metadata: channels={}, in_channels={}, out_channels={}, scales_from={}",
-                        channels, in_channels, out_channels, scales_from
+                        "  Auto-detected metadata: channels={}, in_channels={}, out_channels={}, scales_from={}, scales_to={}",
+                        channels, in_channels, out_channels, scales_from, scales_to
                     );
                 }
             }
@@ -424,7 +432,8 @@ fn main() -> Result<()> {
             .with_channels(channels)
             .with_in_channels(in_channels)
             .with_out_channels(out_channels)
-            .with_scales_from(scales_from);
+            .with_scales_from(scales_from)
+            .with_scales_to(scales_to);
         let m: UpscalerModel<EvalBackend> = config.init(&device);
         let m = m
             .load_file(&model_path, &recorder, &device)
@@ -484,8 +493,8 @@ fn main() -> Result<()> {
     // 7. Assemble output comparison image
     println!("  Assembling grid image ({:?} layout)...", args.layout);
 
-    let triplet_w = (TARGET_SIZE * 3 + 2) as u32; // 770 px
-    let triplet_h = TARGET_SIZE as u32; // 256 px
+    let triplet_w = (target_size * 3 + 2) as u32;
+    let triplet_h = target_size as u32;
     let cell_margin = 8u32;
     let bg_color = image::Rgb([18, 18, 26]);
 
@@ -534,27 +543,27 @@ fn main() -> Result<()> {
         GridLayout::Panels => {
             let cols = 4u32;
             let rows = ((b as u32) + cols - 1) / cols;
-            let panel_w = cols * (TARGET_SIZE as u32) + (cols + 1) * cell_margin;
-            let panel_h = rows * (TARGET_SIZE as u32) + (rows + 1) * cell_margin;
+            let panel_w = cols * (target_size as u32) + (cols + 1) * cell_margin;
+            let panel_h = rows * (target_size as u32) + (rows + 1) * cell_margin;
             let total_w = panel_w * 3 + cell_margin * 2;
             let total_h = panel_h;
             let mut grid_img = image::RgbImage::from_pixel(total_w, total_h, bg_color);
 
             let is_color = cache_info.channels == 3;
             let plane_in = cache_info.input_grid_size * cache_info.input_grid_size;
-            let plane_target = TARGET_SIZE * TARGET_SIZE;
-            let scale = (TARGET_SIZE / cache_info.input_grid_size).max(1);
+            let plane_target = target_size * target_size;
+            let scale = (target_size / cache_info.input_grid_size).max(1);
 
             for (i, s) in samples.iter().enumerate() {
                 let r = (i as u32) / cols;
                 let c = (i as u32) % cols;
-                let x_local = cell_margin + c * (TARGET_SIZE as u32 + cell_margin);
-                let y_local = cell_margin + r * (TARGET_SIZE as u32 + cell_margin);
+                let x_local = cell_margin + c * (target_size as u32 + cell_margin);
+                let y_local = cell_margin + r * (target_size as u32 + cell_margin);
 
                 // Panel 1: Input (x_local)
-                for y in 0..TARGET_SIZE {
+                for y in 0..target_size {
                     let src_y = (y / scale).min(cache_info.input_grid_size - 1);
-                    for x in 0..TARGET_SIZE {
+                    for x in 0..target_size {
                         let src_x = (x / scale).min(cache_info.input_grid_size - 1);
                         let p_in = src_y * cache_info.input_grid_size + src_x;
                         if is_color {
@@ -572,9 +581,9 @@ fn main() -> Result<()> {
                 // Panel 2: Predicted (panel_w + cell_margin + x_local)
                 let x_pred = panel_w + cell_margin + x_local;
                 let pred_slice = &pred_data[i * cache_info.target_len..(i + 1) * cache_info.target_len];
-                for y in 0..TARGET_SIZE {
-                    for x in 0..TARGET_SIZE {
-                        let idx = y * TARGET_SIZE + x;
+                for y in 0..target_size {
+                    for x in 0..target_size {
+                        let idx = y * target_size + x;
                         if is_color {
                             let r_val = (((pred_slice[0 * plane_target + idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                             let g_val = (((pred_slice[1 * plane_target + idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
@@ -589,9 +598,9 @@ fn main() -> Result<()> {
 
                 // Panel 3: Ground Truth (panel_w * 2 + cell_margin * 2 + x_local)
                 let x_gt = panel_w * 2 + cell_margin * 2 + x_local;
-                for y in 0..TARGET_SIZE {
-                    for x in 0..TARGET_SIZE {
-                        let idx = y * TARGET_SIZE + x;
+                for y in 0..target_size {
+                    for x in 0..target_size {
+                        let idx = y * target_size + x;
                         if is_color {
                             let r_val = (((s.target_f32[0 * plane_target + idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                             let g_val = (((s.target_f32[1 * plane_target + idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
@@ -621,6 +630,7 @@ fn main() -> Result<()> {
             x_pos,
             y_pos,
             cache_info.input_grid_size,
+            target_size,
             cache_info.channels,
             &s.input_f32,
             pred_slice,

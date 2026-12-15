@@ -10,7 +10,6 @@ use anyhow::{Context, Result, ensure};
 use burn::{
     backend::Autodiff,
     module::Module,
-    nn::loss::{HuberLossConfig, Reduction},
     optim::{AdamWConfig, GradientsParams, Optimizer},
     prelude::*,
     record::{BinFileRecorder, FullPrecisionSettings},
@@ -90,8 +89,6 @@ impl TrainableUpscaler for CodebookUpscalerModel<TrainBackend> {
 }
 
 pub const UPSCALER_CACHE_MAGIC: &[u8; 8] = b"YUMON_UP";
-pub const TARGET_SIZE: usize = 256;
-pub const TARGET_LEN: usize = TARGET_SIZE * TARGET_SIZE; // 65,536 bytes
 
 #[derive(Parser, Debug)]
 #[command(about = "Train Pass 4/5 Deep Residual Upscaler (Grayscale to Grayscale)")]
@@ -140,6 +137,10 @@ struct Args {
     #[arg(long)]
     scales_from: Option<usize>,
 
+    /// Target output resolution (auto-detected from cache if omitted, e.g. 128 or 256).
+    #[arg(long)]
+    scales_to: Option<usize>,
+
     /// Fraction of samples used for validation.
     #[arg(long, default_value_t = 0.02)]
     val_fraction: f64,
@@ -147,6 +148,10 @@ struct Args {
     /// Enable GAN (PatchGAN discriminator + adversarial loss for sharp textures).
     #[arg(long, default_value_t = false)]
     gan: bool,
+
+    /// Number of initial epochs to warm up generator without GAN loss before enabling discriminator.
+    #[arg(long, default_value_t = 0)]
+    gan_warmup_epochs: usize,
 
     /// Weight of adversarial loss for Generator.
     #[arg(long, default_value_t = 0.02)]
@@ -211,10 +216,14 @@ struct UpscalerConfigFile {
     codebook: bool,
     #[serde(default)]
     scales_from: Option<usize>,
+    #[serde(default)]
+    scales_to: Option<usize>,
     #[serde(default = "default_val_fraction")]
     val_fraction: f64,
     #[serde(default)]
     gan: bool,
+    #[serde(default)]
+    gan_warmup_epochs: usize,
     #[serde(default = "default_adv_weight")]
     adv_weight: f64,
     #[serde(default = "default_feat_weight")]
@@ -255,6 +264,7 @@ fn default_real_label() -> f32 { 0.9 }
 fn default_vgg_weight() -> f64 { 1.0 }
 fn default_vgg_path() -> String { "training-cache/vgg19_features.bin".into() }
 fn default_pixel_weight() -> f64 { 1.0 }
+fn default_scales_to() -> usize { 256 }
 
 #[derive(Serialize, Deserialize, Debug)]
 struct UpscalerMetadata {
@@ -272,6 +282,8 @@ struct UpscalerMetadata {
     #[serde(default)]
     out_channels: usize,
     scales_from: usize,
+    #[serde(default = "default_scales_to")]
+    scales_to: usize,
     gan: bool,
     #[serde(default)]
     codebook: bool,
@@ -288,6 +300,7 @@ struct UpscalerMetadata {
 struct InMemDataset {
     total_samples: usize,
     input_grid_size: usize,
+    target_size: usize,
     channels: usize,
     input_len: usize,
     target_len: usize,
@@ -375,6 +388,7 @@ impl InMemDataset {
         Ok(Self {
             total_samples,
             input_grid_size,
+            target_size,
             channels,
             input_len,
             target_len,
@@ -405,7 +419,7 @@ impl InMemDataset {
             device,
         );
         let target_tensor = Tensor::from_floats(
-            TensorData::new(flat_target, [b, self.channels, TARGET_SIZE, TARGET_SIZE]),
+            TensorData::new(flat_target, [b, self.channels, self.target_size, self.target_size]),
             device,
         );
 
@@ -413,7 +427,7 @@ impl InMemDataset {
     }
 }
 
-/// Save 16-sample visual comparison grid: 4 rows x 4 columns of [Input NN | Model Predicted 256 | Ground Truth 256]
+/// Save 16-sample visual comparison grid: 4 rows x 4 columns of [Input NN | Model Predicted | Ground Truth]
 fn save_preview_grid<B: Backend>(
     dataset: &InMemDataset,
     indices: &[usize],
@@ -423,9 +437,10 @@ fn save_preview_grid<B: Backend>(
     let b = indices.len();
     let cols = 4u32;
     let rows = ((b as u32) + cols - 1) / cols;
+    let target_size = dataset.target_size;
 
-    let triplet_w = (TARGET_SIZE * 3 + 2) as u32; // 770 px
-    let triplet_h = TARGET_SIZE as u32; // 256 px
+    let triplet_w = (target_size * 3 + 2) as u32;
+    let triplet_h = target_size as u32;
     let cell_margin = 8u32;
     let bg_color = image::Rgb([18, 18, 26]);
 
@@ -437,7 +452,7 @@ fn save_preview_grid<B: Backend>(
 
     let in_grid = dataset.input_grid_size;
     let in_len = dataset.input_len;
-    let scale = (TARGET_SIZE / in_grid).max(1);
+    let scale = (target_size / in_grid).max(1);
     let target_len = dataset.target_len;
 
     for (i, &idx) in indices.iter().enumerate() {
@@ -452,12 +467,12 @@ fn save_preview_grid<B: Backend>(
 
         if dataset.channels == 3 {
             let plane_in = in_grid * in_grid;
-            let plane_target = TARGET_SIZE * TARGET_SIZE;
+            let plane_target = target_size * target_size;
 
-            // 1. Input upscaled nearest-neighbor to 256x256
-            for y in 0..TARGET_SIZE {
+            // 1. Input upscaled nearest-neighbor to target_size
+            for y in 0..target_size {
                 let src_y = (y / scale).min(in_grid - 1);
-                for x in 0..TARGET_SIZE {
+                for x in 0..target_size {
                     let src_x = (x / scale).min(in_grid - 1);
                     let p_in = src_y * in_grid + src_x;
                     let r = (((in_slice[0 * plane_in + p_in] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
@@ -468,15 +483,15 @@ fn save_preview_grid<B: Backend>(
             }
 
             // Separator 1
-            for y in 0..TARGET_SIZE {
-                grid_img.put_pixel(x_offset + TARGET_SIZE as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
+            for y in 0..target_size {
+                grid_img.put_pixel(x_offset + target_size as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
             }
 
-            // 2. Model Predicted 256x256 RGB
-            let x_pred_base = x_offset + TARGET_SIZE as u32 + 1;
-            for y in 0..TARGET_SIZE {
-                for x in 0..TARGET_SIZE {
-                    let p_idx = y * TARGET_SIZE + x;
+            // 2. Model Predicted RGB
+            let x_pred_base = x_offset + target_size as u32 + 1;
+            for y in 0..target_size {
+                for x in 0..target_size {
+                    let p_idx = y * target_size + x;
                     let r = (((pred_slice[0 * plane_target + p_idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                     let g = (((pred_slice[1 * plane_target + p_idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                     let b = (((pred_slice[2 * plane_target + p_idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
@@ -485,15 +500,15 @@ fn save_preview_grid<B: Backend>(
             }
 
             // Separator 2
-            for y in 0..TARGET_SIZE {
-                grid_img.put_pixel(x_pred_base + TARGET_SIZE as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
+            for y in 0..target_size {
+                grid_img.put_pixel(x_pred_base + target_size as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
             }
 
-            // 3. Ground Truth 256x256 RGB
-            let x_target_base = x_pred_base + TARGET_SIZE as u32 + 1;
-            for y in 0..TARGET_SIZE {
-                for x in 0..TARGET_SIZE {
-                    let t_idx = y * TARGET_SIZE + x;
+            // 3. Ground Truth RGB
+            let x_target_base = x_pred_base + target_size as u32 + 1;
+            for y in 0..target_size {
+                for x in 0..target_size {
+                    let t_idx = y * target_size + x;
                     let r = (((target_slice[0 * plane_target + t_idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                     let g = (((target_slice[1 * plane_target + t_idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                     let b = (((target_slice[2 * plane_target + t_idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
@@ -501,10 +516,10 @@ fn save_preview_grid<B: Backend>(
                 }
             }
         } else {
-            // 1. Input upscaled nearest-neighbor to 256x256
-            for y in 0..TARGET_SIZE {
+            // 1. Input upscaled nearest-neighbor to target_size
+            for y in 0..target_size {
                 let src_y = (y / scale).min(in_grid - 1);
-                for x in 0..TARGET_SIZE {
+                for x in 0..target_size {
                     let src_x = (x / scale).min(in_grid - 1);
                     let p_in = src_y * in_grid + src_x;
                     let val = (((in_slice[p_in] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
@@ -513,30 +528,30 @@ fn save_preview_grid<B: Backend>(
             }
 
             // Separator 1
-            for y in 0..TARGET_SIZE {
-                grid_img.put_pixel(x_offset + TARGET_SIZE as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
+            for y in 0..target_size {
+                grid_img.put_pixel(x_offset + target_size as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
             }
 
-            // 2. Model Predicted 256x256 Grayscale
-            let x_pred_base = x_offset + TARGET_SIZE as u32 + 1;
-            for y in 0..TARGET_SIZE {
-                for x in 0..TARGET_SIZE {
-                    let p_idx = y * TARGET_SIZE + x;
+            // 2. Model Predicted Grayscale
+            let x_pred_base = x_offset + target_size as u32 + 1;
+            for y in 0..target_size {
+                for x in 0..target_size {
+                    let p_idx = y * target_size + x;
                     let val = (((pred_slice[p_idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                     grid_img.put_pixel(x_pred_base + x as u32, y_offset + y as u32, image::Rgb([val, val, val]));
                 }
             }
 
             // Separator 2
-            for y in 0..TARGET_SIZE {
-                grid_img.put_pixel(x_pred_base + TARGET_SIZE as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
+            for y in 0..target_size {
+                grid_img.put_pixel(x_pred_base + target_size as u32, y_offset + y as u32, image::Rgb([30, 30, 40]));
             }
 
-            // 3. Ground Truth 256x256 Grayscale
-            let x_target_base = x_pred_base + TARGET_SIZE as u32 + 1;
-            for y in 0..TARGET_SIZE {
-                for x in 0..TARGET_SIZE {
-                    let t_idx = y * TARGET_SIZE + x;
+            // 3. Ground Truth Grayscale
+            let x_target_base = x_pred_base + target_size as u32 + 1;
+            for y in 0..target_size {
+                for x in 0..target_size {
+                    let t_idx = y * target_size + x;
                     let val = (((target_slice[t_idx] + 1.0) * 0.5 * 255.0).clamp(0.0, 255.0)) as u8;
                     grid_img.put_pixel(x_target_base + x as u32, y_offset + y as u32, image::Rgb([val, val, val]));
                 }
@@ -566,8 +581,10 @@ fn main() -> Result<()> {
         args.res_blocks = cfg.res_blocks;
         args.codebook = cfg.codebook;
         args.scales_from = cfg.scales_from;
+        args.scales_to = cfg.scales_to;
         args.val_fraction = cfg.val_fraction;
         args.gan = cfg.gan;
+        args.gan_warmup_epochs = cfg.gan_warmup_epochs;
         args.adv_weight = cfg.adv_weight;
         args.feat_weight = cfg.feat_weight;
         args.d_lr = cfg.d_lr;
@@ -619,6 +636,13 @@ fn main() -> Result<()> {
     println!("  Total cache samples: {}", total_samples);
 
     let scales_from = args.scales_from.unwrap_or(dataset.input_grid_size);
+    let scales_to = args.scales_to.unwrap_or(dataset.target_size);
+    ensure!(
+        scales_to == dataset.target_size,
+        "Model scales_to ({}) must match cache target_size ({})",
+        scales_to,
+        dataset.target_size
+    );
 
     let val_count = ((total_samples as f64) * args.val_fraction).max(10.0) as usize;
     let train_count = total_samples.saturating_sub(val_count);
@@ -632,9 +656,13 @@ fn main() -> Result<()> {
 
     println!("  Train samples   : {}", train_indices.len());
     println!("  Val samples     : {}", val_indices.len());
-    println!("  Model resolution: {}x{}x{} -> {}x256x256 ({})", dataset.channels, scales_from, scales_from, dataset.channels, if dataset.channels == 3 { "RGB Color" } else { "Grayscale" });
+    println!("  Model resolution: {}x{}x{} -> {}x{}x{} ({})", dataset.channels, scales_from, scales_from, dataset.channels, scales_to, scales_to, if dataset.channels == 3 { "RGB Color" } else { "Grayscale" });
 
     if args.codebook {
+        ensure!(
+            scales_to == 256,
+            "CodebookUpscalerModel currently only supports scales_to=256 (set codebook: false for 128x128)"
+        );
         let config = CodebookUpscalerModelConfig::new()
             .with_scales_from(scales_from)
             .with_channels(args.channels)
@@ -642,16 +670,17 @@ fn main() -> Result<()> {
             .with_out_channels(dataset.channels)
             .with_num_res_blocks(args.res_blocks);
         let model = config.init(&device);
-        run_training(model, &args, &dataset, scales_from, train_indices, val_indices, &device, true)?;
+        run_training(model, &args, &dataset, scales_from, scales_to, train_indices, val_indices, &device, true)?;
     } else {
         let config = UpscalerModelConfig::new()
             .with_scales_from(scales_from)
+            .with_scales_to(scales_to)
             .with_channels(args.channels)
             .with_in_channels(dataset.channels)
             .with_out_channels(dataset.channels)
             .with_num_res_blocks(args.res_blocks);
         let model = config.init(&device);
-        run_training(model, &args, &dataset, scales_from, train_indices, val_indices, &device, false)?;
+        run_training(model, &args, &dataset, scales_from, scales_to, train_indices, val_indices, &device, false)?;
     }
 
     Ok(())
@@ -662,14 +691,13 @@ fn run_training<M: TrainableUpscaler>(
     args: &Args,
     dataset: &InMemDataset,
     scales_from: usize,
+    scales_to: usize,
     train_indices: Vec<usize>,
     val_indices: Vec<usize>,
     device: &<TrainBackend as Backend>::Device,
     is_codebook: bool,
 ) -> Result<()> {
     let mut rng = thread_rng();
-    let loss_fn = HuberLossConfig::new(1.0).init();
-    let val_loss_fn = HuberLossConfig::new(1.0).init();
 
     let mut optimizer = AdamWConfig::new()
         .with_epsilon(1e-8)
@@ -777,7 +805,8 @@ fn run_training<M: TrainableUpscaler>(
             // Forward pass: Generator produces 1x256x256 grayscale image
             let pred = model.forward_train(input_tensor);
 
-            let (loss, d_loss_item, adv_loss_item) = if discriminator.is_some() {
+            let gan_active = discriminator.is_some() && epoch > args.gan_warmup_epochs;
+            let (loss, d_loss_item, adv_loss_item) = if gan_active {
                 let mut disc = discriminator.take().unwrap();
                 let opt_d = optimizer_d.as_mut().unwrap();
 
@@ -802,12 +831,8 @@ fn run_training<M: TrainableUpscaler>(
                     0.0
                 };
 
-                // 2. Train Generator: Pixel + Edge + Feature Matching + Adversarial
-                let pixel_loss = loss_fn.forward(
-                    pred.clone(),
-                    target_tensor.clone(),
-                    Reduction::Mean,
-                );
+                // 2. Train Generator: Pixel (L1) + Edge + Feature Matching + Adversarial
+                let pixel_loss = (pred.clone() - target_tensor.clone()).abs().mean();
                 let edge_loss = gradient_loss(
                     pred.clone(),
                     target_tensor.clone(),
@@ -860,11 +885,7 @@ fn run_training<M: TrainableUpscaler>(
                 (g_loss, d_val, adv_val)
             } else {
                 // standard
-                let pixel_loss = loss_fn.forward(
-                    pred.clone(),
-                    target_tensor.clone(),
-                    Reduction::Mean,
-                );
+                let pixel_loss = (pred.clone() - target_tensor.clone()).abs().mean();
                 let edge_loss = gradient_loss(
                     pred.clone(),
                     target_tensor.clone(),
@@ -967,7 +988,7 @@ fn run_training<M: TrainableUpscaler>(
         for chunk in val_indices[..eval_count].chunks(args.batch_size) {
             let (input_tensor, target_tensor) = dataset.make_batch_tensors(chunk, device);
             let pred = M::forward_valid(&inference_model, input_tensor);
-            let loss = val_loss_fn.forward(pred, target_tensor, Reduction::Mean);
+            let loss = (pred - target_tensor).abs().mean();
             let loss_val: f32 = loss.into_data().convert::<f32>().to_vec().unwrap()[0];
             val_loss_sum += loss_val;
             val_batches += 1;
@@ -1027,6 +1048,7 @@ fn run_training<M: TrainableUpscaler>(
             in_channels: dataset.channels,
             out_channels: dataset.channels,
             scales_from,
+            scales_to,
             gan: args.gan,
             codebook: is_codebook,
             fsq_levels: if is_codebook { Some(default_fsq_levels()) } else { None },

@@ -9,7 +9,7 @@
 use burn::{
     module::{Ignored, Module},
     nn::{
-        conv::{Conv2d, Conv2dConfig, ConvTranspose2d, ConvTranspose2dConfig},
+        conv::{Conv2d, Conv2dConfig},
         pool::{AdaptiveAvgPool2d, AdaptiveAvgPool2dConfig},
         PaddingConfig2d,
     },
@@ -19,6 +19,28 @@ use burn::{
         Tensor,
     },
 };
+
+/// Nearest-neighbor spatial upsampling by an integer scale factor.
+pub fn upsample_nearest<B: Backend>(x: Tensor<B, 4>, scale: usize) -> Tensor<B, 4> {
+    if scale <= 1 {
+        return x;
+    }
+    let [b, c, h, w] = x.dims();
+    x.reshape([b, c, h, 1, w, 1])
+        .repeat_dim(3, scale)
+        .repeat_dim(5, scale)
+        .reshape([b, c, h * scale, w * scale])
+}
+
+/// Sub-pixel convolution (PixelShuffle) 2x upsampling: `[B, 4*C, H, W] -> [B, C, 2*H, 2*W]`.
+fn pixel_shuffle_2x<B: Backend>(x: Tensor<B, 4>) -> Tensor<B, 4> {
+    let [b, c4, h, w] = x.dims();
+    debug_assert_eq!(c4 % 4, 0, "pixel_shuffle_2x requires channels divisible by 4");
+    let c = c4 / 4;
+    x.reshape([b, c, 2, 2, h, w])
+        .permute([0, 1, 4, 2, 5, 3])
+        .reshape([b, c, h * 2, w * 2])
+}
 
 /// Residual block with two 3x3 convolutions and 0.2 residual scaling.
 #[derive(Module, Debug)]
@@ -50,6 +72,9 @@ impl<B: Backend> ResBlock<B> {
 pub struct UpscalerModelConfig {
     #[config(default = 64)]
     pub scales_from: usize,
+
+    #[config(default = 256)]
+    pub scales_to: usize,
 
     #[config(default = 3)]
     pub in_channels: usize,
@@ -84,9 +109,8 @@ impl UpscalerModelConfig {
 
         // If scales_from <= 32, we add an initial 2x upsampling stage (32 -> 64)
         let (up0, refine_blocks0) = if self.scales_from <= 32 {
-            let up = ConvTranspose2dConfig::new([c, c], [4, 4])
-                .with_stride([2, 2])
-                .with_padding([1, 1])
+            let up = Conv2dConfig::new([c, c * 4], [3, 3])
+                .with_padding(PaddingConfig2d::Same)
                 .init(device);
             let refine = make_res_blocks(self.num_refine_blocks_per_layer, c, device);
             (Some(up), refine)
@@ -94,21 +118,24 @@ impl UpscalerModelConfig {
             (None, Vec::new())
         };
 
-        // Stage 1: 64 -> 128
-        let up1 = ConvTranspose2dConfig::new([c, c_half], [4, 4])
-            .with_stride([2, 2])
-            .with_padding([1, 1])
+        // Stage 1: 64 -> 128 via PixelShuffle
+        let up1 = Conv2dConfig::new([c, c_half * 4], [3, 3])
+            .with_padding(PaddingConfig2d::Same)
             .init(device);
         let refine_blocks1 = make_res_blocks(self.num_refine_blocks_per_layer, c_half, device);
 
-        // Stage 2: 128 -> 256
-        let up2 = ConvTranspose2dConfig::new([c_half, c_half], [4, 4])
-            .with_stride([2, 2])
-            .with_padding([1, 1])
-            .init(device);
-        let refine_blocks2 = make_res_blocks(self.num_refine_blocks_per_layer, c_half, device);
+        // Optional Stage 2: 128 -> 256 via PixelShuffle (skipped when scales_to <= 128)
+        let (up2, refine_blocks2) = if self.scales_to >= 256 {
+            let up = Conv2dConfig::new([c_half, c_half * 4], [3, 3])
+                .with_padding(PaddingConfig2d::Same)
+                .init(device);
+            let refine = make_res_blocks(self.num_refine_blocks_per_layer, c_half, device);
+            (Some(up), refine)
+        } else {
+            (None, Vec::new())
+        };
 
-        // Final output convolution
+        // Final output convolution (predicts high-frequency residual added to upsampled input)
         let out_conv = Conv2dConfig::new([c_half, self.out_channels], [3, 3])
             .with_padding(PaddingConfig2d::Same)
             .init(device);
@@ -138,19 +165,19 @@ fn make_res_blocks<B: Backend>(
         .collect()
 }
 
-/// The Generative Upscaler (64x64/32x32 -> 256x256 Grayscale).
+/// The Generative Upscaler (64x64/32x32 -> 128x128 or 256x256).
 #[derive(Module, Debug)]
 pub struct UpscalerModel<B: Backend> {
     stem: Conv2d<B>,
     res_blocks: Vec<ResBlock<B>>,
 
-    up0: Option<ConvTranspose2d<B>>,
+    up0: Option<Conv2d<B>>,
     refine_blocks0: Vec<ResBlock<B>>,
 
-    up1: ConvTranspose2d<B>,
+    up1: Conv2d<B>,
     refine_blocks1: Vec<ResBlock<B>>,
 
-    up2: ConvTranspose2d<B>,
+    up2: Option<Conv2d<B>>,
     refine_blocks2: Vec<ResBlock<B>>,
 
     out_conv: Conv2d<B>,
@@ -160,10 +187,11 @@ pub struct UpscalerModel<B: Backend> {
 
 impl<B: Backend> UpscalerModel<B> {
     /// Forward pass:
-    /// Input:  `[batch, 1, H, W]` (Grayscale values in [-1.0, 1.0])
-    /// Output: `[batch, 1, 256, 256]` (Super-resolved Grayscale values in [-1.0, 1.0])
+    /// Input:  `[batch, C, H, W]` (values in [-1.0, 1.0])
+    /// Output: `[batch, C, scales_to, scales_to]` (Super-resolved values)
     pub fn forward(&self, x: Tensor<B, 4>) -> Tensor<B, 4> {
-        let mut f = relu(self.stem.forward(x));
+        let [_, _, in_h, _] = x.dims();
+        let mut f = relu(self.stem.forward(x.clone()));
 
         for block in &self.res_blocks {
             f = block.forward(f);
@@ -171,25 +199,30 @@ impl<B: Backend> UpscalerModel<B> {
 
         // Optional 32 -> 64 upsampling
         if let Some(up0) = &self.up0 {
-            f = relu(up0.forward(f));
+            f = relu(pixel_shuffle_2x(up0.forward(f)));
             for block in &self.refine_blocks0 {
                 f = block.forward(f);
             }
         }
 
         // 64 -> 128 upsampling
-        f = relu(self.up1.forward(f));
+        f = relu(pixel_shuffle_2x(self.up1.forward(f)));
         for block in &self.refine_blocks1 {
             f = block.forward(f);
         }
 
-        // 128 -> 256 upsampling
-        f = relu(self.up2.forward(f));
-        for block in &self.refine_blocks2 {
-            f = block.forward(f);
+        // Optional 128 -> 256 upsampling
+        if let Some(up2) = &self.up2 {
+            f = relu(pixel_shuffle_2x(up2.forward(f)));
+            for block in &self.refine_blocks2 {
+                f = block.forward(f);
+            }
         }
 
-        tanh(self.out_conv.forward(f))
+        let residual = self.out_conv.forward(f);
+        let [_, _, out_h, _] = residual.dims();
+        let base = upsample_nearest(x, (out_h / in_h).max(1));
+        base + residual
     }
 }
 
@@ -367,9 +400,8 @@ impl CodebookUpscalerModelConfig {
 
         // Optional 32 -> 64 upsampling
         let (up0, refine_blocks0) = if self.scales_from <= 32 {
-            let up = ConvTranspose2dConfig::new([c, c], [4, 4])
-                .with_stride([2, 2])
-                .with_padding([1, 1])
+            let up = Conv2dConfig::new([c, c * 4], [3, 3])
+                .with_padding(PaddingConfig2d::Same)
                 .init(device);
             let refine = make_res_blocks(self.num_refine_blocks_per_layer, c, device);
             (Some(up), refine)
@@ -377,17 +409,15 @@ impl CodebookUpscalerModelConfig {
             (None, Vec::new())
         };
 
-        // Stage 1: 64 -> 128
-        let up1 = ConvTranspose2dConfig::new([c, c_half], [4, 4])
-            .with_stride([2, 2])
-            .with_padding([1, 1])
+        // Stage 1: 64 -> 128 via PixelShuffle
+        let up1 = Conv2dConfig::new([c, c_half * 4], [3, 3])
+            .with_padding(PaddingConfig2d::Same)
             .init(device);
         let refine_blocks1 = make_res_blocks(self.num_refine_blocks_per_layer, c_half, device);
 
-        // Stage 2: 128 -> 256
-        let up2 = ConvTranspose2dConfig::new([c_half, c_half], [4, 4])
-            .with_stride([2, 2])
-            .with_padding([1, 1])
+        // Stage 2: 128 -> 256 via PixelShuffle
+        let up2 = Conv2dConfig::new([c_half, c_half * 4], [3, 3])
+            .with_padding(PaddingConfig2d::Same)
             .init(device);
         let refine_blocks2 = make_res_blocks(self.num_refine_blocks_per_layer, c_half, device);
 
@@ -429,13 +459,13 @@ pub struct CodebookUpscalerModel<B: Backend> {
     from_fsq: Conv2d<B>,
     post_fsq_blocks: Vec<ResBlock<B>>,
 
-    up0: Option<ConvTranspose2d<B>>,
+    up0: Option<Conv2d<B>>,
     refine_blocks0: Vec<ResBlock<B>>,
 
-    up1: ConvTranspose2d<B>,
+    up1: Conv2d<B>,
     refine_blocks1: Vec<ResBlock<B>>,
 
-    up2: ConvTranspose2d<B>,
+    up2: Conv2d<B>,
     refine_blocks2: Vec<ResBlock<B>>,
 
     out_conv: Conv2d<B>,
@@ -462,20 +492,20 @@ impl<B: Backend> CodebookUpscalerModel<B> {
 
         // Optional 32 -> 64 upsampling
         if let Some(up0) = &self.up0 {
-            f = relu(up0.forward(f));
+            f = relu(pixel_shuffle_2x(up0.forward(f)));
             for block in &self.refine_blocks0 {
                 f = block.forward(f);
             }
         }
 
         // 64 -> 128 upsampling
-        f = relu(self.up1.forward(f));
+        f = relu(pixel_shuffle_2x(self.up1.forward(f)));
         for block in &self.refine_blocks1 {
             f = block.forward(f);
         }
 
         // 128 -> 256 upsampling
-        f = relu(self.up2.forward(f));
+        f = relu(pixel_shuffle_2x(self.up2.forward(f)));
         for block in &self.refine_blocks2 {
             f = block.forward(f);
         }
@@ -501,18 +531,18 @@ impl<B: Backend> CodebookUpscalerModel<B> {
         }
 
         if let Some(up0) = &self.up0 {
-            f = relu(up0.forward(f));
+            f = relu(pixel_shuffle_2x(up0.forward(f)));
             for block in &self.refine_blocks0 {
                 f = block.forward(f);
             }
         }
 
-        f = relu(self.up1.forward(f));
+        f = relu(pixel_shuffle_2x(self.up1.forward(f)));
         for block in &self.refine_blocks1 {
             f = block.forward(f);
         }
 
-        f = relu(self.up2.forward(f));
+        f = relu(pixel_shuffle_2x(self.up2.forward(f)));
         for block in &self.refine_blocks2 {
             f = block.forward(f);
         }
@@ -564,8 +594,9 @@ pub fn patch_variance_loss<B: Backend>(
     pred: Tensor<B, 4>,
     target: Tensor<B, 4>,
 ) -> Tensor<B, 1> {
-    let pool_4x4: AdaptiveAvgPool2d = AdaptiveAvgPool2dConfig::new([64, 64]).init();
-    let pool_8x8: AdaptiveAvgPool2d = AdaptiveAvgPool2dConfig::new([32, 32]).init();
+    let [_, _, h, w] = pred.dims();
+    let pool_4x4: AdaptiveAvgPool2d = AdaptiveAvgPool2dConfig::new([(h / 4).max(1), (w / 4).max(1)]).init();
+    let pool_8x8: AdaptiveAvgPool2d = AdaptiveAvgPool2dConfig::new([(h / 8).max(1), (w / 8).max(1)]).init();
 
     // 1. Scale 1: 4x4 micro-texture patches
     let mean_pred_4 = pool_4x4.forward(pred.clone());
@@ -655,6 +686,24 @@ mod tests {
         let input: Tensor<TestBackend, 4> = Tensor::zeros([1, 3, 64, 64], &device);
         let output = model.forward(input);
         assert_eq!(output.dims(), [1, 3, 256, 256]);
+    }
+
+    #[test]
+    fn test_upscaler_128_forward() {
+        let device = Default::default();
+        let config = UpscalerModelConfig::new()
+            .with_scales_from(64)
+            .with_scales_to(128)
+            .with_channels(32)
+            .with_in_channels(3)
+            .with_out_channels(3)
+            .with_num_res_blocks(2)
+            .with_num_refine_blocks_per_layer(1);
+
+        let model: UpscalerModel<TestBackend> = config.init(&device);
+        let input: Tensor<TestBackend, 4> = Tensor::zeros([1, 3, 64, 64], &device);
+        let output = model.forward(input);
+        assert_eq!(output.dims(), [1, 3, 128, 128]);
     }
 }
 
