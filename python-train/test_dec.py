@@ -146,6 +146,97 @@ def test_seekbird_training_and_som_schedule():
     assert losses[-1] < losses[0] - 0.5
 
 
+def test_grad_checkpoint_matches_uncheckpointed():
+    tokens = torch.randint(3, 97, (3, 24))
+    grads_ref = None
+    logits_ref = None
+    aux_ref = None
+    for mode in ("none", "loop", "all"):
+        torch.manual_seed(0)
+        model = YumonDec(seekbird_tiny_config()).train()
+        logits, aux = model(tokens[:, :-1], progress=0.1, grad_checkpoint=mode)
+        loss = torch.nn.functional.cross_entropy(logits.reshape(-1, 97), tokens[:, 1:].reshape(-1)) + aux
+        loss.backward()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        if mode == "none":
+            logits_ref, aux_ref, grads_ref = logits.detach(), aux.detach(), grads
+        else:
+            assert torch.allclose(logits.detach(), logits_ref, atol=1e-5), f"{mode} logits mismatch"
+            assert torch.allclose(aux.detach(), aux_ref, atol=1e-5), f"{mode} aux mismatch"
+            assert grads.keys() == grads_ref.keys(), f"{mode} grad keys mismatch"
+            for n in grads_ref:
+                assert torch.allclose(grads[n], grads_ref[n], atol=1e-4, rtol=1e-4), f"{mode} grad mismatch on {n}"
+
+
+def test_grad_accum_matches_full_batch():
+    torch.manual_seed(0)
+    tokens = torch.randint(3, 97, (4, 20))
+    targets = tokens[:, 1:].clone()
+    targets[0, 10:] = PAD  # unequal supervised counts per micro-batch
+
+    torch.manual_seed(1)
+    m_full = YumonDec(seekbird_tiny_config()).train()
+    logits, aux = m_full(tokens[:, :-1], progress=0.2)
+    loss_full = torch.nn.functional.cross_entropy(logits.reshape(-1, 97), targets.reshape(-1), ignore_index=PAD) + aux
+    loss_full.backward()
+    grads_full = {n: p.grad.clone() for n, p in m_full.named_parameters() if p.grad is not None}
+
+    torch.manual_seed(1)
+    m_acc = YumonDec(seekbird_tiny_config()).train()
+    step_sup = int((targets != PAD).sum())
+    step_tok = int((tokens[:, :-1] != PAD).sum())
+    for s in (0, 2):
+        sub_tok, sub_tgt = tokens[s:s + 2, :-1], targets[s:s + 2]
+        sup = int((sub_tgt != PAD).sum())
+        tok = int((sub_tok != PAD).sum())
+        w_ce = sup / step_sup
+        w_aux = tok / step_tok
+        lo, au = m_acc(sub_tok, progress=0.2)
+        ce = torch.nn.functional.cross_entropy(lo.reshape(-1, 97), sub_tgt.reshape(-1), ignore_index=PAD)
+        (ce * w_ce + au * w_aux).backward()
+    for n, g in grads_full.items():
+        ga = dict(m_acc.named_parameters())[n].grad
+        assert torch.allclose(ga, g, atol=1e-4, rtol=1e-4), f"grad accum mismatch on {n}"
+
+
+def test_train_dec_resume_and_grad_accum():
+    import json, os, subprocess, sys, tempfile
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    cfg_path = os.path.join(root, "configs", "decoder-base", "yumon-newbird-t4.json")
+    cache_path = os.path.join(root, "training-cache", "massive-512-4x", "pretrain", "samples.bin")
+    if not (os.path.exists(cfg_path) and os.path.exists(cache_path)):
+        return
+    with open(cfg_path) as f:
+        cfg = json.load(f)
+    # Use a tiny copy of the config so the CPU resume test completes in seconds.
+    cfg.update(vocab_size=8192, token_embed_dim=32, embed_dim=32, n_layers=6, attn_heads=4, ff_dim=64,
+               engram={"layers": [3], "max_ngram": 4, "heads": 2, "head_dim": 8, "table_rows": 64,
+                       "kernel": 4, "seed": 0, "som": [{"order": 3, "coarsen": 2}]},
+               ngram={"layers": [1], "num_clusters": 16, "heads": 4, "loss_weight": 0.25, "seed": 1,
+                      "torus": [4, 4], "sigma": [2.0, 0.5], "sigma_until": 0.25},
+               loop={"core": [3, 5], "passes": 2, "inject": "none"},
+               dca={"k": 4, "prelude": True},
+               batch_size=4, epochs=1)
+    train_py = os.path.join(os.path.dirname(__file__), "train_dec.py")
+    with tempfile.TemporaryDirectory() as td:
+        tmp_cfg = os.path.join(td, "cfg.json")
+        out_dir = os.path.join(td, "out")
+        with open(tmp_cfg, "w") as f:
+            json.dump(cfg, f)
+        base = [sys.executable, train_py, "--config", tmp_cfg, "--root", root, "--out", out_dir,
+                "--device", "cpu", "--precision", "fp32", "--batch-size", "2", "--grad-accum", "2",
+                "--grad-checkpoint", "loop", "--limit-samples", "64", "--log-every", "1",
+                "--gen-every", "999", "--val-every", "999"]
+        r1 = subprocess.run(base + ["--max-steps", "2"], capture_output=True, text=True, check=True)
+        assert "micro-batch 2 x grad_accum 2 = 4" in r1.stdout, r1.stdout
+        assert os.path.exists(os.path.join(out_dir, "checkpoint.pt"))
+        r2 = subprocess.run(base + ["--max-steps", "4"], capture_output=True, text=True, check=True)
+        assert "Resumed from step 2" in r2.stdout, r2.stdout
+        assert "Done: step 4, 2 steps this run" in r2.stdout, r2.stdout
+        ckpt = torch.load(os.path.join(out_dir, "checkpoint.pt"), map_location="cpu", weights_only=False)
+        assert ckpt["step"] == 4 and ckpt["effective_batch_size"] == 4
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

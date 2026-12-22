@@ -22,6 +22,7 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_ckpt
 
 ROPE_THETA = 10_000.0
 PAD_TOKEN = 0
@@ -574,8 +575,9 @@ class Engram(nn.Module):
         memory = self.table(ids).reshape(b, s, -1)
         key = self.key_norm(self.key_proj(memory))
         query = self.query_norm(x)
-        gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(self.width)
-        gate = torch.sigmoid(gate.sign() * gate.abs().clamp(min=1e-6).sqrt())
+        # Compute gate in FP32 to avoid FP16 overflow on dot products over wide dims.
+        gate = (key.float() * query.float()).sum(dim=-1, keepdim=True) / math.sqrt(self.width)
+        gate = torch.sigmoid(gate.sign() * gate.abs().clamp(min=1e-6).sqrt()).to(x.dtype)
         value = self.value_proj(memory) * gate
 
         d = self.max_ngram
@@ -713,9 +715,23 @@ class YumonDec(nn.Module):
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
 
-    def forward(self, tokens: torch.Tensor, progress: float = 1.0) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _should_checkpoint(self, layer: int, grad_checkpoint: str) -> bool:
+        if not self.training or grad_checkpoint == "none":
+            return False
+        if grad_checkpoint == "all":
+            return True
+        if grad_checkpoint == "loop":
+            if self.cfg.loop is None:
+                return False
+            a, b = self.cfg.loop.core
+            return a <= layer <= b
+        raise ValueError(f"bad grad_checkpoint mode {grad_checkpoint!r} (expected none, loop, or all)")
+
+    def forward(self, tokens: torch.Tensor, progress: float = 1.0,
+                grad_checkpoint: str = "none") -> Tuple[torch.Tensor, torch.Tensor]:
         """Logits [batch, seq, vocab] (fp32) and the N-Grammer centroid loss.
-        Right-padded rows only: attention is causal, so PAD keys follow every real query."""
+        Right-padded rows only: attention is causal, so PAD keys follow every real query.
+        grad_checkpoint: 'none' | 'loop' | 'all' (uses non-reentrant checkpointing on blocks)."""
         x = self.embedding(tokens)
         if self.embed_in is not None:
             x = self.embed_in(x)
@@ -744,6 +760,7 @@ class YumonDec(nn.Module):
                     else:
                         x = nxt
             block = self.blocks[layer]
+            use_ckpt = self._should_checkpoint(layer, grad_checkpoint)
             if stack is not None:
                 if self.cfg.loop and self.cfg.loop.core[0] == layer and pass_idx == 0:
                     stack.pin_prelude()
@@ -751,7 +768,12 @@ class YumonDec(nn.Module):
                 xq = self.dca[3 * i].mix(g, g_hat)
                 xk = self.dca[3 * i + 1].mix(g, g_hat)
                 xv = self.dca[3 * i + 2].mix(g, g_hat)
-                stack.push(block.forward_dca(xq, xk, xv, self.rope_cos, self.rope_sin))
+                if use_ckpt:
+                    out = grad_ckpt(block.forward_dca, xq, xk, xv, self.rope_cos, self.rope_sin,
+                                    use_reentrant=False)
+                else:
+                    out = block.forward_dca(xq, xk, xv, self.rope_cos, self.rope_sin)
+                stack.push(out)
             else:
                 if self.cfg.loop and layer == self.cfg.loop.core[0]:
                     if pass_idx == 0:
@@ -759,7 +781,10 @@ class YumonDec(nn.Module):
                             prelude = x
                     elif prelude is not None:
                         x = loop_inject(self.cfg.loop.inject, x, prelude)
-                x = block(x, self.rope_cos, self.rope_sin)
+                if use_ckpt:
+                    x = grad_ckpt(block, x, self.rope_cos, self.rope_sin, use_reentrant=False)
+                else:
+                    x = block(x, self.rope_cos, self.rope_sin)
 
         if stack is not None:
             g, g_hat = stack.stacked()
@@ -786,8 +811,15 @@ def generate(model: YumonDec, prompt_ids: List[int], max_tokens: int, temperatur
     for _ in range(max_tokens):
         if len(ids) >= model.cfg.max_seq_len:
             break
-        logits, _ = model(torch.tensor([ids], device=device))
-        top, idx = (logits[0, -1] / temperature).topk(top_k)
+        if device.type == "xla":
+            # Fixed-length input avoids recompiling XLA on every generated token.
+            padded = ids + [0] * (model.cfg.max_seq_len - len(ids))
+            logits, _ = model(torch.tensor([padded], device=device))
+            step_logits = logits[0, len(ids) - 1]
+        else:
+            logits, _ = model(torch.tensor([ids], device=device))
+            step_logits = logits[0, -1]
+        top, idx = (step_logits / temperature).topk(top_k)
         nxt = int(idx[torch.multinomial(torch.softmax(top, -1).cpu(), 1, generator=generator)])
         if nxt in (0, 2):  # PAD, EOS
             break

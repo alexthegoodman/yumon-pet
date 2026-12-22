@@ -13,7 +13,7 @@
   "vocab_size": 8192,
   "token_embed_dim": 128,
   "embed_dim": 64,
-  "n_layers": 6,
+  "n_layers": 8,
   "attn_heads": 4,
   "mlp_kind": "swiglu",
   "ff_dim": 256,
@@ -24,6 +24,7 @@
   "validation_fraction": 0.00005,
   "out_dir": "checkpoints/yumon-seekbird-hyper-tiny",
   "tie_embeddings": true,
+  "attention": "selective",
   "eval_stage": "base",
   "ngram": {
     "layers": [1],
@@ -38,11 +39,11 @@
   "gated_attention": "elementwise",
   "engram": {
     "layers": [2],
-    "max_ngram": 4,
-    "heads": 4,
-    "head_dim": 16,
-    "table_rows": 16384,
-    "kernel": 4,
+    "max_ngram": 6,
+    "heads": 8,
+    "head_dim": 32,
+    "table_rows": 1048576,
+    "kernel": 6,
     "seed": 0,
     "som": [
       {"order": 3, "coarsen": 2},

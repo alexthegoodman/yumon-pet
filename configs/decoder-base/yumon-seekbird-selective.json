@@ -13,16 +13,16 @@
   "vocab_size": 8192,
   "token_embed_dim": 128,
   "embed_dim": 128,
-  "n_layers": 6,
+  "n_layers": 10,
   "attn_heads": 4,
   "mlp_kind": "swiglu",
   "ff_dim": 256,
   "batch_size": 4,
   "epochs": 2,
-  "first_lr": 0.0002,
-  "last_lr": 0.00002,
+  "first_lr": 0.001,
+  "last_lr": 0.0001,
   "validation_fraction": 0.00005,
-  "out_dir": "checkpoints/yumon-seekbird-selective",
+  "out_dir": "checkpoints/yumon-seekbird-selective-deep",
   "tie_embeddings": true,
   "attention": "selective",
   "eval_stage": "base",
@@ -38,11 +38,11 @@
   },
   "gated_attention": "elementwise",
   "engram": {
-    "layers": [2],
+    "layers": [3],
     "max_ngram": 4,
     "heads": 4,
     "head_dim": 16,
-    "table_rows": 16384,
+    "table_rows": 65536,
     "kernel": 4,
     "seed": 0,
     "som": [
@@ -51,7 +51,7 @@
     ]
   },
   "loop": {
-    "core": [3, 5],
+    "core": [4, 9],
     "passes": 3,
     "inject": "none"
   },

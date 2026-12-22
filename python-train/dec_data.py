@@ -113,9 +113,9 @@ def _used(ids: np.ndarray) -> int:
     return int(pad[0]) if len(pad) else len(ids)
 
 
-def build_batch(cache: Cache, idx: Sequence[int], sep: List[int], max_seq_len: int
-                ) -> Tuple[np.ndarray, np.ndarray, int]:
-    """`build_moe_batch` then `trim_batch`: (ids [rows, seq], targets [rows, seq], supervised)."""
+def build_batch(cache: Cache, idx: Sequence[int], sep: List[int], max_seq_len: int,
+                trim: bool = True) -> Tuple[np.ndarray, np.ndarray, int]:
+    """`build_moe_batch` (optionally with `trim_batch`): (ids [rows, seq], targets [rows, seq], supervised)."""
     rows = len(idx)
     seq = np.zeros((rows, max_seq_len), np.int64)
     tgt = np.zeros((rows, max_seq_len), np.int64)
@@ -132,6 +132,8 @@ def build_batch(cache: Cache, idx: Sequence[int], sep: List[int], max_seq_len: i
         if end > begin:
             tgt[r, begin:end] = seq[r, begin + 1:end + 1]
     supervised = int((tgt != PAD).sum())
+    if not trim:
+        return seq, tgt, supervised
     used = lambda a: np.where((a != PAD).any(0))[0]
     cols = np.concatenate([used(seq), used(tgt)])
     keep = max(int(cols.max()) + 1 if len(cols) else 0, 1)
