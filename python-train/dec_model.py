@@ -73,6 +73,18 @@ class DcaConfig:
 
 
 @dataclass
+class MtpConfig:
+    depth: int = 2
+    loss_weight: float = 0.3
+
+    def __post_init__(self):
+        if self.depth < 1:
+            raise ValueError(f"mtp.depth must be >= 1, got {self.depth}")
+        if self.loss_weight < 0.0:
+            raise ValueError(f"mtp.loss_weight must be >= 0, got {self.loss_weight}")
+
+
+@dataclass
 class DecConfig:
     vocab_size: int
     embed_dim: int
@@ -91,6 +103,7 @@ class DecConfig:
     engram: Optional[EngramConfig] = None
     loop: Optional[LoopConfig] = None
     dca: Optional[DcaConfig] = None
+    mtp: Optional[MtpConfig] = None
     dropout: float = 0.05
 
     @property
@@ -121,6 +134,7 @@ class DecConfig:
         eg = c.get("engram")
         lp = c.get("loop")
         dc = c.get("dca")
+        mt = c.get("mtp")
         return cls(
             vocab_size=c["vocab_size"], embed_dim=c["embed_dim"], n_layers=c["n_layers"],
             attn_heads=c["attn_heads"], ff_dim=c["ff_dim"], max_seq_len=c["max_seq_len"],
@@ -134,6 +148,7 @@ class DecConfig:
             engram=_parse_engram(eg) if eg else None,
             loop=LoopConfig(**lp) if lp else None,
             dca=DcaConfig(**dc) if dc else None,
+            mtp=MtpConfig(**mt) if mt else None,
         )
 
     def to_dict(self) -> dict:
@@ -150,6 +165,8 @@ class DecConfig:
             d["loop"] = LoopConfig(**d["loop"])
         if d.get("dca"):
             d["dca"] = DcaConfig(**d["dca"])
+        if d.get("mtp"):
+            d["mtp"] = MtpConfig(**d["mtp"])
         return cls(**d)
 
 
@@ -680,6 +697,29 @@ class DcaStack:
         return g, g_hat
 
 
+class MtpModule(nn.Module):
+    """One sequential DeepSeek-V3 Multi-Token Prediction (MTP) step.
+
+    Takes the previous un-normed hidden state h_{k-1} [B, L, D] and the embedded
+    future token x_{t+k} [B, L, D], applies RMSNorm to each, concatenates and
+    projects 2D -> D, then runs one transformer Block. The returned hidden state
+    h_k feeds both the shared output head (predicting x_{t+k+1}) and step k+1.
+    """
+
+    def __init__(self, cfg: DecConfig, layer: int):
+        super().__init__()
+        w = cfg.embed_dim
+        self.h_norm = RMSNorm(w)
+        self.e_norm = RMSNorm(w)
+        self.proj = linear(2 * w, w)
+        self.block = Block(cfg, layer)
+
+    def forward(self, h_prev: torch.Tensor, e_future: torch.Tensor,
+                cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        x = self.proj(torch.cat([self.h_norm(h_prev), self.e_norm(e_future)], dim=-1))
+        return self.block(x, cos, sin)
+
+
 class YumonDec(nn.Module):
     def __init__(self, cfg: DecConfig):
         super().__init__()
@@ -711,6 +751,9 @@ class YumonDec(nn.Module):
         self.norm = RMSNorm(w)
         self.head_down = linear(w, t, 1 / math.sqrt(w)) if cfg.tie_embeddings and t != w else None
         self.token_head = None if cfg.tie_embeddings else nn.Linear(w, cfg.vocab_size)
+        self.mtp = nn.ModuleList(
+            [MtpModule(cfg, cfg.n_layers + k) for k in range(cfg.mtp.depth)]
+        ) if cfg.mtp else nn.ModuleList()
         cos, sin = rope_tables(cfg.max_seq_len, cfg.head_dim)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
@@ -727,15 +770,28 @@ class YumonDec(nn.Module):
             return a <= layer <= b
         raise ValueError(f"bad grad_checkpoint mode {grad_checkpoint!r} (expected none, loop, or all)")
 
+    def _lm_head(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.norm(x)
+        if self.token_head is not None:
+            return self.token_head(x).float()
+        if self.head_down is not None:
+            x = self.head_down(x)
+        return (x @ self.embedding.weight.to(x.dtype).t()).float()
+
     def forward(self, tokens: torch.Tensor, progress: float = 1.0,
-                grad_checkpoint: str = "none") -> Tuple[torch.Tensor, torch.Tensor]:
+                grad_checkpoint: str = "none",
+                mtp_targets: Optional[torch.Tensor] = None):
         """Logits [batch, seq, vocab] (fp32) and the N-Grammer centroid loss.
+        When `mtp_targets` [batch, seq] is supplied and `cfg.mtp` is set, also returns
+        a fp32 tensor [depth] of summed cross-entropy per extra MTP depth (k = 1..depth,
+        predicting tokens[t+1+k] = mtp_targets[t+k] when both mtp_targets[t] and
+        mtp_targets[t+k] are non-PAD).
         Right-padded rows only: attention is causal, so PAD keys follow every real query.
         grad_checkpoint: 'none' | 'loop' | 'all' (uses non-reentrant checkpointing on blocks)."""
-        x = self.embedding(tokens)
+        emb_raw = self.embedding(tokens)
         if self.embed_in is not None:
-            x = self.embed_in(x)
-        x = self.dropout(x)
+            emb_raw = self.embed_in(emb_raw)
+        x = self.dropout(emb_raw)
         aux = x.new_zeros((), dtype=torch.float32)
         mask = (tokens != PAD_TOKEN) if self.ngram else None
         codes: Optional[torch.Tensor] = None
@@ -789,12 +845,39 @@ class YumonDec(nn.Module):
         if stack is not None:
             g, g_hat = stack.stacked()
             x = self.dca[-1].mix(g, g_hat)
-        x = self.norm(x)
-        if self.token_head is not None:
-            return self.token_head(x).float(), aux
-        if self.head_down is not None:
-            x = self.head_down(x)
-        return (x @ self.embedding.weight.to(x.dtype).t()).float(), aux
+        logits = self._lm_head(x)
+        if mtp_targets is None:
+            return logits, aux
+        if not self.mtp:
+            raise ValueError("mtp_targets passed to model configured without mtp")
+        if mtp_targets.shape != tokens.shape:
+            raise ValueError(f"mtp_targets shape {tuple(mtp_targets.shape)} != tokens shape {tuple(tokens.shape)}")
+
+        mtp_sums = []
+        h_prev = x
+        seq_len = tokens.shape[1]
+        for k, module in enumerate(self.mtp, start=1):
+            if seq_len <= k:
+                mtp_sums.append(aux.new_zeros(()))
+                continue
+            h_in = h_prev[:, :seq_len - k]
+            e_future = self.dropout(emb_raw[:, k:seq_len])
+            if self._should_checkpoint(self.cfg.n_layers + k - 1, grad_checkpoint):
+                h_next = grad_ckpt(module, h_in, e_future, self.rope_cos, self.rope_sin,
+                                   use_reentrant=False)
+            else:
+                h_next = module(h_in, e_future, self.rope_cos, self.rope_sin)
+            tgt_k = mtp_targets[:, k:seq_len]
+            valid_k = (mtp_targets[:, :seq_len - k] != PAD_TOKEN) & (tgt_k != PAD_TOKEN)
+            masked_tgt_k = torch.where(valid_k, tgt_k, PAD_TOKEN)
+            logits_k = self._lm_head(h_next)
+            nll_k = F.cross_entropy(logits_k.reshape(-1, logits_k.shape[-1]),
+                                    masked_tgt_k.reshape(-1),
+                                    ignore_index=PAD_TOKEN,
+                                    reduction="sum")
+            mtp_sums.append(nll_k)
+            h_prev = h_next
+        return logits, aux, torch.stack(mtp_sums)
 
     def param_count(self) -> int:
         return sum(p.numel() for p in self.parameters())

@@ -141,24 +141,50 @@ def top3_correct(logits: torch.Tensor, targets: torch.Tensor) -> int:
     return int(top3_correct_tensor(logits, targets))
 
 
+def mtp_valid_counts(targets: np.ndarray, depth: int):
+    """Per-depth count of supervised (t, t+k) pairs for k = 1..depth."""
+    seq_len = targets.shape[1]
+    return [
+        int(((targets[:, :-k] != PAD) & (targets[:, k:] != PAD)).sum()) if seq_len > k else 0
+        for k in range(1, depth + 1)
+    ]
+
+
 @torch.no_grad()
 def evaluate(model, cache, idx, sep, cfg, batch_size, device, amp):
-    """Held-out (loss, top3, tokens) in batches of `batch_size`, plus the loss of the first
-    three held-out rows run one at a time and in one batch (they must agree)."""
+    """Held-out (loss, top3, tokens, b1, batched, val_mtp) in batches of `batch_size`, plus
+    the loss of the first three held-out rows run one at a time and in one batch (they must agree)."""
     model.eval()
     trim = device.type != "xla"
+    use_mtp = cfg.mtp is not None
     nll, correct, tokens = 0.0, 0, 0
+    mtp_nll = [0.0] * cfg.mtp.depth if use_mtp else []
+    mtp_cnt = [0] * cfg.mtp.depth if use_mtp else []
     for s in range(0, len(idx), batch_size):
-        ids, tgt, sup = build_batch(cache, idx[s:s + batch_size], sep, cfg.max_seq_len, trim=trim)
+        ids_np, tgt_np, sup = build_batch(cache, idx[s:s + batch_size], sep, cfg.max_seq_len, trim=trim)
         if sup == 0:
             continue
-        ids, tgt = torch.from_numpy(ids).to(device), torch.from_numpy(tgt).to(device)
+        ids, tgt = torch.from_numpy(ids_np).to(device), torch.from_numpy(tgt_np).to(device)
         with amp():
-            logits, _ = model(ids)
+            if use_mtp:
+                logits, _, mtp_sums = model(ids, mtp_targets=tgt)
+            else:
+                logits, _ = model(ids)
         flat = logits.reshape(-1, logits.shape[-1])
         nll += float(F.cross_entropy(flat, tgt.reshape(-1), ignore_index=PAD, reduction="sum"))
         correct += top3_correct(flat, tgt.reshape(-1))
         tokens += sup
+        if use_mtp:
+            counts = mtp_valid_counts(tgt_np, cfg.mtp.depth)
+            sums = mtp_sums.detach().cpu().tolist()
+            for k in range(cfg.mtp.depth):
+                mtp_nll[k] += sums[k]
+                mtp_cnt[k] += counts[k]
+
+    val_mtp = None
+    if use_mtp:
+        active = [mtp_nll[k] / mtp_cnt[k] for k in range(cfg.mtp.depth) if mtp_cnt[k] > 0]
+        val_mtp = sum(active) / len(active) if active else 0.0
 
     def rows_loss(groups):
         total, count = 0.0, 0
@@ -175,7 +201,7 @@ def evaluate(model, cache, idx, sep, cfg, batch_size, device, amp):
     first = list(idx[:3])
     b1, batched = rows_loss([[i] for i in first]), rows_loss([first])
     model.train()
-    return nll / max(tokens, 1), correct / max(tokens, 1), tokens, b1, batched
+    return nll / max(tokens, 1), correct / max(tokens, 1), tokens, b1, batched, val_mtp
 
 
 @torch.no_grad()
@@ -285,7 +311,12 @@ def main():
 
     torch.manual_seed(seed % 2**63)
     model = YumonDec(cfg).to(device)
+    use_mtp = cfg.mtp is not None
     print(f"Decoder: {model.param_count() / 1e6:.2f}M parameters (frozen JL maps are buffers, not counted)")
+    if use_mtp:
+        mtp_params = sum(p.numel() for p in model.mtp.parameters())
+        print(f"MTP: depth={cfg.mtp.depth} (predicts t+1..t+{cfg.mtp.depth + 1}), "
+              f"loss_weight={cfg.mtp.loss_weight}, {mtp_params / 1e6:.2f}M extra params")
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=first_lr, betas=(0.9, 0.999), eps=1e-7, weight_decay=0.01)
 
@@ -317,8 +348,10 @@ def main():
         print("Note: skipping torch.compile on TPU/XLA (XLA compiles the graph natively)")
     fwd = torch.compile(model) if (args.compile and not is_xla) else model
 
-    train_csv = Csv(os.path.join(out, "train.csv"), ["step", "loss", "avg_loss", "lr", "top3", "entropy"])
-    val_csv = Csv(os.path.join(out, "val.csv"), ["step", "val_loss", "val_top3", "tokens", "val_b1", "val_b1_batched"])
+    train_cols = ["step", "loss", "avg_loss", "lr", "top3", "entropy"] + (["mtp_loss"] if use_mtp else [])
+    val_cols = ["step", "val_loss", "val_top3", "tokens", "val_b1", "val_b1_batched"] + (["val_mtp"] if use_mtp else [])
+    train_csv = Csv(os.path.join(out, "train.csv"), train_cols)
+    val_csv = Csv(os.path.join(out, "val.csv"), val_cols)
     gen_path = os.path.join(out, "inference_log.txt")
 
     def xla_sync():
@@ -343,10 +376,14 @@ def main():
         saver(model.state_dict(), os.path.join(out, "model.pt"))
 
     def validate():
-        loss, top3, tokens, b1, batched = evaluate(model, cache, val_idx, sep, cfg, batch_size, device, amp)
-        print(f"val_loss {loss:.4f} val_top3 {top3 * 100:.2f}% over {tokens} held-out tokens "
+        loss, top3, tokens, b1, batched, val_mtp = evaluate(model, cache, val_idx, sep, cfg, batch_size, device, amp)
+        mtp_str = f" val_mtp {val_mtp:.4f}" if use_mtp else ""
+        print(f"val_loss {loss:.4f}{mtp_str} val_top3 {top3 * 100:.2f}% over {tokens} held-out tokens "
               f"(first 3 rows one at a time {b1:.4f}, batched {batched:.4f})")
-        val_csv.row(step, loss, top3, tokens, b1, batched)
+        if use_mtp:
+            val_csv.row(step, loss, top3, tokens, b1, batched, val_mtp)
+        else:
+            val_csv.row(step, loss, top3, tokens, b1, batched)
         if abs(b1 - batched) > 0.05:
             print(f"WARNING: held-out rows score {b1:.4f} alone but {batched:.4f} batched: rows are mixing")
 
@@ -370,6 +407,7 @@ def main():
             micro_batches = []
             step_sup = 0
             step_tok = 0
+            step_mtp_counts = [0] * cfg.mtp.depth if use_mtp else []
             for m in range(0, len(chunk), batch_size):
                 m_ids, m_tgt, m_sup = build_batch(cache, chunk[m:m + batch_size], sep,
                                                   cfg.max_seq_len, trim=trim_train)
@@ -378,22 +416,40 @@ def main():
                     micro_batches.append((m_ids, m_tgt, m_sup, m_tok))
                     step_sup += m_sup
                     step_tok += m_tok
+                    if use_mtp:
+                        c = mtp_valid_counts(m_tgt, cfg.mtp.depth)
+                        for k in range(cfg.mtp.depth):
+                            step_mtp_counts[k] += c[k]
             if step_sup == 0:
                 step += 1
                 continue
             opt.zero_grad(set_to_none=True)
             ce_step = torch.zeros((), device=device)
+            mtp_step = torch.zeros((), device=device)
             top3_step = torch.zeros((), dtype=torch.long, device=device)
+            active_depths = sum(1 for c in step_mtp_counts if c > 0) if use_mtp else 0
             for m_ids, m_tgt, m_sup, m_tok in micro_batches:
                 w_ce = m_sup / step_sup
                 w_aux = m_tok / max(step_tok, 1)
                 ids = torch.from_numpy(m_ids).to(device, non_blocking=True)
                 tgt = torch.from_numpy(m_tgt).to(device, non_blocking=True)
                 with amp():
-                    logits, aux = fwd(ids, progress=progress, grad_checkpoint=args.grad_checkpoint)
+                    if use_mtp:
+                        logits, aux, mtp_sums = fwd(ids, progress=progress,
+                                                    grad_checkpoint=args.grad_checkpoint,
+                                                    mtp_targets=tgt)
+                    else:
+                        logits, aux = fwd(ids, progress=progress, grad_checkpoint=args.grad_checkpoint)
                 flat = logits.reshape(-1, logits.shape[-1])
                 ce = F.cross_entropy(flat, tgt.reshape(-1), ignore_index=PAD)
                 loss = ce * w_ce + aux * w_aux
+                if use_mtp and active_depths > 0:
+                    mtp_mean_sum = torch.zeros((), device=device, dtype=torch.float32)
+                    for k, cnt in enumerate(step_mtp_counts):
+                        if cnt > 0:
+                            mtp_mean_sum = mtp_mean_sum + mtp_sums[k] / cnt
+                    loss = loss + mtp_mean_sum * (cfg.mtp.loss_weight / cfg.mtp.depth)
+                    mtp_step = mtp_step + mtp_mean_sum.detach() / active_depths
                 if use_scaler:
                     scaler.scale(loss).backward()
                 else:
@@ -431,10 +487,15 @@ def main():
                         entropy = float((ent * real).sum() / real.sum().clamp(min=1))
                     rate = (step - start_step) / max(time.time() - start, 1e-9)
                     scale_str = f" scale {scaler.get_scale():.0f}" if use_scaler else ""
+                    mtp_val = float(mtp_step) if use_mtp else 0.0
+                    mtp_str = f" mtp {mtp_val:.4f}" if use_mtp else ""
                     print(f"epoch {epoch + 1}/{epochs} batch {batch + 1}/{steps_per_epoch} loss {ce_val:.4f} "
-                          f"avg {avg_loss_val:.4f} lr {lr:.2e} entropy {entropy:.4f} top3 {correct / step_sup * 100:.2f}% "
+                          f"avg {avg_loss_val:.4f}{mtp_str} lr {lr:.2e} entropy {entropy:.4f} top3 {correct / step_sup * 100:.2f}% "
                           f"avg_top3 {avg_top3_val:.2f}%{scale_str} ({rate:.1f} steps/s)", flush=True)
-                    train_csv.row(step, ce_val, avg_loss_val, lr, correct / step_sup, entropy)
+                    if use_mtp:
+                        train_csv.row(step, ce_val, avg_loss_val, lr, correct / step_sup, entropy, mtp_val)
+                    else:
+                        train_csv.row(step, ce_val, avg_loss_val, lr, correct / step_sup, entropy)
                 if need_gen:
                     title = f"epoch {epoch + 1}/{epochs} batch {batch + 1}/{steps_per_epoch} | avg_loss {avg_loss_val:.4f}"
                     for line in write_generations(model, tok, sep, gen_path, title, device, amp, seed + step)[:5]:

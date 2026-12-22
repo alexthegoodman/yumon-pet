@@ -39,6 +39,8 @@ def burn_state(sd: dict, cfg: DecConfig) -> dict:
     out = {}
     for name, t in sd.items():
         parts = name.split(".")
+        if parts[0] == "mtp":
+            continue  # training-only MTP heads are not exported to Rust
         if parts[0] == "blocks" and parts[2] == "jl":
             name = f"jl.{int(parts[1]) - cfg.jl_from_layer}.weight"
         elif parts[0] == "blocks" and parts[2] == "gate":
@@ -127,7 +129,8 @@ def main():
     shutil.copyfile(os.path.join(args.checkpoint, "tokenizer.json"), os.path.join(args.out, "tokenizer.json"))
     with open(os.path.join(args.out, "parity.json"), "w") as f:
         json.dump(parity(model, tok), f)
-    print(f"wrote {args.out} ({model.param_count():,} params); next: "
+    mtp_note = f"; skipped {cfg.mtp.depth} MTP head(s)" if cfg.mtp else ""
+    print(f"wrote {args.out} ({model.param_count():,} params{mtp_note}); next: "
           f"cargo run --release --bin import_torch_dec -- {args.out}")
 
 
