@@ -27,6 +27,16 @@
   "mlp_kind": "swiglu",
   "attention": "flash",
   "gated_attention": "elementwise",
+  "ngram": {
+    "layers": [0],
+    "num_clusters": 1024,
+    "heads": 4,
+    "loss_weight": 0.25,
+    "seed": 1,
+    "torus": [32, 32],
+    "sigma": [8, 0.5],
+    "sigma_until": 0.25
+  },
   "engram": {
     "layers": [1],
     "max_ngram": 4,
@@ -37,19 +47,9 @@
     "seed": 0
   },
   "loop": {
-    "core": [3, 7],
+    "core": [2, 9],
     "passes": 3,
     "inject": "none"
-  },
-  "ngram": {
-    "layers": [9],
-    "num_clusters": 1024,
-    "heads": 4,
-    "loss_weight": 0.25,
-    "seed": 1,
-    "torus": [32, 32],
-    "sigma": [8, 0.5],
-    "sigma_until": 0.25
   },
   "dca": {
     "k": 4,
