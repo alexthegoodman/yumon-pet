@@ -1,6 +1,6 @@
 {
   "architecture": "decoder-only",
-  "cache": "training-cache/massive-512-4x/pretrain/samples.bin",
+  "cache": "training-cache/massive-2/pretrain/samples.bin",
   "eval_stage": "base",
   "shuffle": true,
   "exclude_dirs": [
@@ -16,7 +16,7 @@
   "validation_fraction": 0.00005,
   "batch_size": 2,
   "epochs": 2,
-  "max_seq_len": 512,
+  "max_seq_len": 256,
   "vocab_size": 8192,
   "token_embed_dim": 256,
   "embed_dim": 128,
@@ -25,7 +25,7 @@
   "ff_dim": 512,
   "tie_embeddings": true,
   "mlp_kind": "swiglu",
-  "attention": "selective",
+  "attention": "flash",
   "gated_attention": "elementwise",
   "engram": {
     "layers": [1],
