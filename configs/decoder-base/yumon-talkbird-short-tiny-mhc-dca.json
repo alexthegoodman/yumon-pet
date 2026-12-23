@@ -1,0 +1,71 @@
+{
+  "architecture": "decoder-only",
+  "cache": "training-cache/massive-2/pretrain/samples.bin",
+  "eval_stage": "base",
+  "shuffle": true,
+  "exclude_dirs": [
+    ".git",
+    "target",
+    "node_modules"
+  ],
+  "out_dir": "checkpoints/yumon-talkbird-tiny-mhc-dca-1",
+  "tokenizer": "yumon_bpe",
+  "seed": 4815162342,
+  "first_lr": 0.0002,
+  "last_lr": 0.00002,
+  "validation_fraction": 0.00005,
+  "batch_size": 2,
+  "epochs": 2,
+  "max_seq_len": 256,
+  "vocab_size": 8192,
+  "token_embed_dim": 256,
+  "embed_dim": 64,
+  "n_layers": 8,
+  "attn_heads": 4,
+  "ff_dim": 256,
+  "tie_embeddings": true,
+  "mlp_kind": "swiglu",
+  "attention": "flash",
+  "gated_attention": "elementwise",
+  "ngram": {
+    "layers": [0],
+    "num_clusters": 256,
+    "heads": 4,
+    "loss_weight": 0.25,
+    "seed": 1,
+    "torus": [16, 16],
+    "sigma": [8, 0.5],
+    "sigma_until": 0.25
+  },
+  "engram": {
+    "layers": [1],
+    "max_ngram": 4,
+    "heads": 4,
+    "head_dim": 16,
+    "table_rows": 4096,
+    "kernel": 4,
+    "seed": 0
+  },
+  "loop": {
+    "core": [2, 6],
+    "passes": 3,
+    "inject": "none"
+  },
+  "dca": {
+    "k": 4,
+    "prelude": true
+  },
+  "mhc": {
+    "streams": 4,
+    "sinkhorn_iters": 20,
+    "alpha_init": 0.01,
+    "separate_pre_qkv": true,
+    "dca_mode": "per_stream",
+    "res_diag_init": 3.0,
+    "init_jitter": 0.02
+  },
+  "mtp": {
+    "depth": 2,
+    "loss_weight": 0.3
+  }
+}

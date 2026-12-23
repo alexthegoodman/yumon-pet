@@ -313,6 +313,12 @@ def main():
     model = YumonDec(cfg).to(device)
     use_mtp = cfg.mtp is not None
     print(f"Decoder: {model.param_count() / 1e6:.2f}M parameters (frozen JL maps are buffers, not counted)")
+    if cfg.mhc is not None:
+        mhc_params = sum(p.numel() for p in model.mhc.parameters()) + sum(p.numel() for p in model.mhc_out.parameters())
+        dca_params = sum(p.numel() for p in model.dca.parameters())
+        print(f"mHC: streams={cfg.mhc.streams}, dca_mode={cfg.mhc.dca_mode}, "
+              f"sinkhorn_iters={cfg.mhc.sinkhorn_iters}, separate_pre_qkv={cfg.mhc.separate_pre_qkv}, "
+              f"mhc={mhc_params / 1e3:.1f}k, dca={dca_params / 1e3:.1f}k params")
     if use_mtp:
         mtp_params = sum(p.numel() for p in model.mtp.parameters())
         print(f"MTP: depth={cfg.mtp.depth} (predicts t+1..t+{cfg.mtp.depth + 1}), "
@@ -386,6 +392,14 @@ def main():
             val_csv.row(step, loss, top3, tokens, b1, batched)
         if abs(b1 - batched) > 0.05:
             print(f"WARNING: held-out rows score {b1:.4f} alone but {batched:.4f} batched: rows are mixing")
+        if cfg.mhc is not None and len(val_idx) > 0:
+            diag_ids, _, _ = build_batch(cache, list(val_idx[:min(len(val_idx), 4)]), sep, cfg.max_seq_len, trim=not is_xla)
+            with amp():
+                stats = model.mhc_diagnostics(torch.from_numpy(diag_ids).to(device))
+            if stats is not None:
+                print(f"  mHC: res_diag={stats['res_diag']:.3f} res_ent={stats['res_ent']:.3f} "
+                      f"pre_std={stats['pre_std']:.4f} post_mean={stats['post_mean']:.3f} "
+                      f"stream_spread={stats['stream_spread']:.4f}")
 
     model.train()
     start, start_step = time.time(), step

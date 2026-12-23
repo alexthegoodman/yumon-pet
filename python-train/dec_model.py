@@ -73,6 +73,29 @@ class DcaConfig:
 
 
 @dataclass
+class MhcConfig:
+    streams: int = 4
+    sinkhorn_iters: int = 20
+    alpha_init: float = 0.01
+    separate_pre_qkv: bool = True
+    dca_mode: str = "per_stream"  # per_stream | shared
+    res_diag_init: float = 3.0
+    init_jitter: float = 0.02
+
+    def __post_init__(self):
+        if self.streams < 2:
+            raise ValueError(f"mhc.streams must be >= 2, got {self.streams}")
+        if self.sinkhorn_iters < 1:
+            raise ValueError(f"mhc.sinkhorn_iters must be >= 1, got {self.sinkhorn_iters}")
+        if self.alpha_init < 0.0:
+            raise ValueError(f"mhc.alpha_init must be >= 0, got {self.alpha_init}")
+        if self.dca_mode not in ("per_stream", "shared"):
+            raise ValueError(f"mhc.dca_mode must be 'per_stream' or 'shared', got {self.dca_mode!r}")
+        if self.init_jitter < 0.0:
+            raise ValueError(f"mhc.init_jitter must be >= 0, got {self.init_jitter}")
+
+
+@dataclass
 class MtpConfig:
     depth: int = 2
     loss_weight: float = 0.3
@@ -103,6 +126,7 @@ class DecConfig:
     engram: Optional[EngramConfig] = None
     loop: Optional[LoopConfig] = None
     dca: Optional[DcaConfig] = None
+    mhc: Optional[MhcConfig] = None
     mtp: Optional[MtpConfig] = None
     dropout: float = 0.05
 
@@ -134,6 +158,7 @@ class DecConfig:
         eg = c.get("engram")
         lp = c.get("loop")
         dc = c.get("dca")
+        mh = c.get("mhc")
         mt = c.get("mtp")
         return cls(
             vocab_size=c["vocab_size"], embed_dim=c["embed_dim"], n_layers=c["n_layers"],
@@ -148,6 +173,7 @@ class DecConfig:
             engram=_parse_engram(eg) if eg else None,
             loop=LoopConfig(**lp) if lp else None,
             dca=DcaConfig(**dc) if dc else None,
+            mhc=MhcConfig(**mh) if mh else None,
             mtp=MtpConfig(**mt) if mt else None,
         )
 
@@ -165,6 +191,8 @@ class DecConfig:
             d["loop"] = LoopConfig(**d["loop"])
         if d.get("dca"):
             d["dca"] = DcaConfig(**d["dca"])
+        if d.get("mhc"):
+            d["mhc"] = MhcConfig(**d["mhc"])
         if d.get("mtp"):
             d["mtp"] = MtpConfig(**d["mtp"])
         return cls(**d)
@@ -697,6 +725,207 @@ class DcaStack:
         return g, g_hat
 
 
+def sinkhorn_knopp(logits: torch.Tensor, iters: int) -> torch.Tensor:
+    """Project [..., n, n] logits onto the Birkhoff polytope (doubly stochastic matrices) in FP32.
+
+    Uses log-domain Sinkhorn-Knopp (`logsumexp`) so extreme logits never underflow a row/col to zero.
+    """
+    log_m = logits.float()
+    for _ in range(iters):
+        log_m = log_m - torch.logsumexp(log_m, dim=-1, keepdim=True)
+        log_m = log_m - torch.logsumexp(log_m, dim=-2, keepdim=True)
+    return torch.exp(log_m)
+
+
+class MultiStreamDcaGrn(nn.Module):
+    """Per-stream GRN-v3 mix over each stream's DCA stack (g shape [B, S, n, slots, D])."""
+
+    def __init__(self, cfg: DcaConfig, streams: int, width: int):
+        super().__init__()
+        slots = 2 + int(cfg.prelude) + cfg.k
+        b = torch.ones(streams, slots, width)
+        if cfg.prelude:
+            b[:, 1, :].zero_()
+        self.b = nn.Parameter(b)
+        self.w = nn.Parameter(torch.empty(streams, width).normal_(0.0, 1e-3))
+
+    def mix(self, g: torch.Tensor, g_hat: torch.Tensor) -> torch.Tensor:
+        # g, g_hat: [B, S, n, slots, D]
+        score = F.relu((g_hat * self.w.unsqueeze(1).to(g_hat.dtype)).sum(dim=-1, keepdim=True))
+        weights = self.b.to(g.dtype) + score
+        return (g * weights).sum(dim=3)  # [B, S, n, D]
+
+
+class MhcMix(nn.Module):
+    """Manifold-Constrained Hyper-Connection mixing weights for one step (arXiv:2512.24880).
+
+    Produces H_pre (list of 3 [B, S, n] tensors for q/k/v), H_post [B, S, n],
+    and doubly stochastic H_res [B, S, n, n] via Sinkhorn-Knopp in FP32.
+    """
+
+    def __init__(self, cfg: MhcConfig, width: int):
+        super().__init__()
+        n = cfg.streams
+        self.n = n
+        self.sinkhorn_iters = cfg.sinkhorn_iters
+        self.separate_pre_qkv = cfg.separate_pre_qkv
+        self.num_pre = 3 if cfg.separate_pre_qkv else 1
+        out_dim = self.num_pre * n + n + n * n
+
+        self.norm = RMSNorm(n * width)
+        self.phi = linear(n * width, out_dim, std=0.02)
+        self.alpha_pre = nn.Parameter(torch.full((self.num_pre,), cfg.alpha_init))
+        self.alpha_post = nn.Parameter(torch.tensor(cfg.alpha_init))
+        self.alpha_res = nn.Parameter(torch.tensor(cfg.alpha_init))
+
+        # Initialize sigmoid(b_pre) = 1/n so summed Q/K/V match plain DCA scale at step 0
+        # (important because Block adds x_base = xq directly to attn_out before ffn_norm).
+        b_pre = torch.full((self.num_pre, n), -math.log(n - 1))
+        b_post = torch.zeros(n)
+        if cfg.init_jitter > 0.0:
+            jp = torch.randn(self.num_pre, n) * cfg.init_jitter
+            b_pre = b_pre + (jp - jp.mean(dim=-1, keepdim=True))
+            jo = torch.randn(n) * cfg.init_jitter
+            b_post = b_post + (jo - jo.mean())
+        self.b_pre = nn.Parameter(b_pre)
+        self.b_post = nn.Parameter(b_post)
+        self.b_res = nn.Parameter(torch.eye(n) * cfg.res_diag_init)
+
+    def forward(self, x_flat: torch.Tensor) -> Tuple[List[torch.Tensor], torch.Tensor, torch.Tensor]:
+        b, s, _ = x_flat.shape
+        n = self.n
+        with torch.autocast(x_flat.device.type, enabled=False):
+            x_hat = self.norm(x_flat.float())
+            raw = F.linear(x_hat, self.phi.weight.float())
+            split_pre = self.num_pre * n
+            split_post = split_pre + n
+
+            pre_raw = raw[..., :split_pre].view(b, s, self.num_pre, n)
+            pre_logits = pre_raw * self.alpha_pre.float().view(1, 1, self.num_pre, 1) + self.b_pre.float()
+            h_pre = torch.sigmoid(pre_logits)  # [B, S, num_pre, n]
+
+            post_raw = raw[..., split_pre:split_post]
+            post_logits = post_raw * self.alpha_post.float() + self.b_post.float()
+            h_post = 2.0 * torch.sigmoid(post_logits)  # [B, S, n]
+
+            res_raw = raw[..., split_post:].view(b, s, n, n)
+            res_logits = res_raw * self.alpha_res.float() + self.b_res.float()
+            h_res = sinkhorn_knopp(res_logits, self.sinkhorn_iters)  # [B, S, n, n]
+
+        dt = x_flat.dtype
+        if self.separate_pre_qkv:
+            h_pre_list = [h_pre[:, :, 0].to(dt), h_pre[:, :, 1].to(dt), h_pre[:, :, 2].to(dt)]
+        else:
+            p0 = h_pre[:, :, 0].to(dt)
+            h_pre_list = [p0, p0, p0]
+        return h_pre_list, h_post.to(dt), h_res.to(dt)
+
+
+class MhcOut(nn.Module):
+    """Final non-negative collapse of n parallel streams to a single [B, S, D] vector."""
+
+    def __init__(self, cfg: MhcConfig, width: int):
+        super().__init__()
+        n = cfg.streams
+        self.norm = RMSNorm(n * width)
+        self.phi = linear(n * width, n, std=0.02)
+        self.alpha = nn.Parameter(torch.tensor(cfg.alpha_init))
+        self.b = nn.Parameter(torch.zeros(n))
+
+    def weights(self, x_streams: torch.Tensor) -> torch.Tensor:
+        b, s, n, d = x_streams.shape
+        with torch.autocast(x_streams.device.type, enabled=False):
+            x_hat = self.norm(x_streams.float().reshape(b, s, n * d))
+            logits = F.linear(x_hat, self.phi.weight.float()) * self.alpha.float() + self.b.float()
+            return F.softmax(logits, dim=-1)  # [B, S, n], non-negative and sums to 1
+
+    def forward(self, x_streams: torch.Tensor) -> torch.Tensor:
+        w = self.weights(x_streams).to(x_streams.dtype)
+        return (x_streams * w.unsqueeze(-1)).sum(dim=2)
+
+
+class MhcDcaStack:
+    """n parallel DCA residual stacks with slot-wise doubly stochastic mixing."""
+
+    def __init__(self, x: torch.Tensor, dca_cfg: DcaConfig, streams: int):
+        self.cfg = dca_cfg
+        self.streams = streams
+        x_n = x.unsqueeze(2).expand(-1, -1, streams, -1).contiguous()
+        self.input = x_n
+        self.prelude: Optional[torch.Tensor] = None
+        self.middle: Optional[torch.Tensor] = None
+        self.recent: deque = deque()
+        self.total = x_n
+
+    def mean_sum(self) -> torch.Tensor:
+        return self.total.mean(dim=2)
+
+    def flat_sum(self) -> torch.Tensor:
+        b, s, n, d = self.total.shape
+        return self.total.reshape(b, s, n * d)
+
+    def update_delta(self, delta: torch.Tensor) -> None:
+        d_n = delta.unsqueeze(2)
+        if self.recent:
+            self.recent[0] = self.recent[0] + d_n
+        else:
+            self.input = self.input + d_n
+        self.total = self.total + d_n
+
+    def pin_prelude(self) -> None:
+        if self.cfg.prelude:
+            self.prelude = self.total
+
+    def mix_streams(self, h_res: torch.Tensor) -> None:
+        """Apply doubly stochastic H_res [B, S, n, n] across streams slot-by-slot in one matmul."""
+        present: List[torch.Tensor] = [self.input]
+        has_prelude = self.prelude is not None
+        has_middle = self.middle is not None
+        n_recent = len(self.recent)
+        if has_prelude:
+            present.append(self.prelude)
+        if has_middle:
+            present.append(self.middle)
+        present.extend(self.recent)
+        present.append(self.total)
+
+        m = len(present)
+        b, s, n, d = self.input.shape
+        stacked = torch.stack(present, dim=3).reshape(b, s, n, m * d)
+        mixed = torch.matmul(h_res.to(stacked.dtype), stacked).view(b, s, n, m, d)
+        parts = mixed.unbind(dim=3)
+
+        idx = 0
+        self.input = parts[idx]; idx += 1
+        if has_prelude:
+            self.prelude = parts[idx]; idx += 1
+        if has_middle:
+            self.middle = parts[idx]; idx += 1
+        self.recent = deque(parts[idx:idx + n_recent]); idx += n_recent
+        self.total = parts[idx]
+
+    def push(self, out_per_stream: torch.Tensor) -> None:
+        self.total = self.total + out_per_stream
+        self.recent.appendleft(out_per_stream)
+        if len(self.recent) > self.cfg.k:
+            old = self.recent.pop()
+            self.middle = old if self.middle is None else (self.middle + old)
+
+    def stacked(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        z = torch.zeros_like(self.input)
+        entries = [self.input]
+        if self.cfg.prelude:
+            entries.append(self.prelude if self.prelude is not None else z)
+        entries.append(self.middle if self.middle is not None else z)
+        entries.extend(self.recent[i] if i < len(self.recent) else z for i in range(self.cfg.k))
+        g = torch.stack(entries, dim=3)  # [B, S, n, slots, D]
+        if self.cfg.score_norm:
+            g_hat = g * torch.rsqrt(g.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(g.dtype)
+        else:
+            g_hat = g
+        return g, g_hat
+
+
 class MtpModule(nn.Module):
     """One sequential DeepSeek-V3 Multi-Token Prediction (MTP) step.
 
@@ -745,9 +974,26 @@ class YumonDec(nn.Module):
         else:
             self.engram = nn.ModuleDict()
         self._steps = loop_steps(cfg.loop, cfg.n_layers)
-        self.dca = nn.ModuleList(
-            [DcaGrn(cfg.dca, w) for _ in range(3 * len(self._steps) + 1)]
-        ) if cfg.dca else nn.ModuleList()
+        if cfg.mhc is not None:
+            if cfg.dca is None:
+                raise ValueError("mhc currently requires dca to be configured")
+            n_streams = cfg.mhc.streams
+            if cfg.mhc.dca_mode == "per_stream":
+                self.dca = nn.ModuleList(
+                    [MultiStreamDcaGrn(cfg.dca, n_streams, w) for _ in range(3 * len(self._steps) + 1)]
+                )
+            else:
+                self.dca = nn.ModuleList(
+                    [DcaGrn(cfg.dca, w) for _ in range(3 * len(self._steps) + 1)]
+                )
+            self.mhc = nn.ModuleList([MhcMix(cfg.mhc, w) for _ in range(len(self._steps))])
+            self.mhc_out = MhcOut(cfg.mhc, w)
+        else:
+            self.dca = nn.ModuleList(
+                [DcaGrn(cfg.dca, w) for _ in range(3 * len(self._steps) + 1)]
+            ) if cfg.dca else nn.ModuleList()
+            self.mhc = nn.ModuleList()
+            self.mhc_out = None
         self.norm = RMSNorm(w)
         self.head_down = linear(w, t, 1 / math.sqrt(w)) if cfg.tie_embeddings and t != w else None
         self.token_head = None if cfg.tie_embeddings else nn.Linear(w, cfg.vocab_size)
@@ -769,6 +1015,32 @@ class YumonDec(nn.Module):
             a, b = self.cfg.loop.core
             return a <= layer <= b
         raise ValueError(f"bad grad_checkpoint mode {grad_checkpoint!r} (expected none, loop, or all)")
+
+    def _mhc_qkv(self, step: int, g: torch.Tensor, g_hat: torch.Tensor,
+                 h_pre_q: torch.Tensor, h_pre_k: torch.Tensor, h_pre_v: torch.Tensor
+                 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.cfg.mhc.dca_mode == "per_stream":
+            xq_s = self.dca[3 * step].mix(g, g_hat)
+            xk_s = self.dca[3 * step + 1].mix(g, g_hat)
+            xv_s = self.dca[3 * step + 2].mix(g, g_hat)
+            return (
+                (h_pre_q.unsqueeze(-1) * xq_s).sum(dim=2),
+                (h_pre_k.unsqueeze(-1) * xk_s).sum(dim=2),
+                (h_pre_v.unsqueeze(-1) * xv_s).sum(dim=2),
+            )
+        gq = (h_pre_q.unsqueeze(-1).unsqueeze(-1) * g).sum(dim=2)
+        gk = (h_pre_k.unsqueeze(-1).unsqueeze(-1) * g).sum(dim=2)
+        gv = (h_pre_v.unsqueeze(-1).unsqueeze(-1) * g).sum(dim=2)
+        if self.cfg.dca.score_norm:
+            sn = lambda t: t * torch.rsqrt(t.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(t.dtype)
+            gq_hat, gk_hat, gv_hat = sn(gq), sn(gk), sn(gv)
+        else:
+            gq_hat, gk_hat, gv_hat = gq, gk, gv
+        return (
+            self.dca[3 * step].mix(gq, gq_hat),
+            self.dca[3 * step + 1].mix(gk, gk_hat),
+            self.dca[3 * step + 2].mix(gv, gv_hat),
+        )
 
     def _lm_head(self, x: torch.Tensor) -> torch.Tensor:
         x = self.norm(x)
@@ -795,29 +1067,54 @@ class YumonDec(nn.Module):
         aux = x.new_zeros((), dtype=torch.float32)
         mask = (tokens != PAD_TOKEN) if self.ngram else None
         codes: Optional[torch.Tensor] = None
-        stack = DcaStack(x, self.cfg.dca) if self.cfg.dca else None
+        mhc_stack = MhcDcaStack(x, self.cfg.dca, self.cfg.mhc.streams) if self.cfg.mhc else None
+        stack = DcaStack(x, self.cfg.dca) if (self.cfg.dca and mhc_stack is None) else None
         prelude: Optional[torch.Tensor] = None
 
         for i, (layer, pass_idx) in enumerate(self._steps):
             if pass_idx == 0:
                 if str(layer) in self.ngram:
-                    cur = stack.sum() if stack is not None else x
-                    nxt, loss, codes = self.ngram[str(layer)](cur, mask=mask, progress=progress)
-                    aux = aux + loss
-                    if stack is not None:
-                        stack.update(nxt)
+                    if mhc_stack is not None:
+                        cur = mhc_stack.mean_sum()
+                        nxt, loss, codes = self.ngram[str(layer)](cur, mask=mask, progress=progress)
+                        aux = aux + loss
+                        mhc_stack.update_delta(nxt - cur)
                     else:
-                        x = nxt
+                        cur = stack.sum() if stack is not None else x
+                        nxt, loss, codes = self.ngram[str(layer)](cur, mask=mask, progress=progress)
+                        aux = aux + loss
+                        if stack is not None:
+                            stack.update(nxt)
+                        else:
+                            x = nxt
                 if str(layer) in self.engram:
-                    cur = stack.sum() if stack is not None else x
-                    nxt = self.engram[str(layer)](cur, tokens, codes)
-                    if stack is not None:
-                        stack.update(nxt)
+                    if mhc_stack is not None:
+                        cur = mhc_stack.mean_sum()
+                        nxt = self.engram[str(layer)](cur, tokens, codes)
+                        mhc_stack.update_delta(nxt - cur)
                     else:
-                        x = nxt
+                        cur = stack.sum() if stack is not None else x
+                        nxt = self.engram[str(layer)](cur, tokens, codes)
+                        if stack is not None:
+                            stack.update(nxt)
+                        else:
+                            x = nxt
             block = self.blocks[layer]
             use_ckpt = self._should_checkpoint(layer, grad_checkpoint)
-            if stack is not None:
+            if mhc_stack is not None:
+                if self.cfg.loop and self.cfg.loop.core[0] == layer and pass_idx == 0:
+                    mhc_stack.pin_prelude()
+                g, g_hat = mhc_stack.stacked()
+                [h_pre_q, h_pre_k, h_pre_v], h_post, h_res = self.mhc[i](mhc_stack.flat_sum())
+                xq, xk, xv = self._mhc_qkv(i, g, g_hat, h_pre_q, h_pre_k, h_pre_v)
+                if use_ckpt:
+                    out = grad_ckpt(block.forward_dca, xq, xk, xv, self.rope_cos, self.rope_sin,
+                                    use_reentrant=False)
+                else:
+                    out = block.forward_dca(xq, xk, xv, self.rope_cos, self.rope_sin)
+                mhc_stack.mix_streams(h_res)
+                mhc_stack.push(h_post.unsqueeze(-1) * out.unsqueeze(2))
+            elif stack is not None:
                 if self.cfg.loop and self.cfg.loop.core[0] == layer and pass_idx == 0:
                     stack.pin_prelude()
                 g, g_hat = stack.stacked()
@@ -842,7 +1139,19 @@ class YumonDec(nn.Module):
                 else:
                     x = block(x, self.rope_cos, self.rope_sin)
 
-        if stack is not None:
+        if mhc_stack is not None:
+            g, g_hat = mhc_stack.stacked()
+            if self.cfg.mhc.dca_mode == "per_stream":
+                x = self.mhc_out(self.dca[-1].mix(g, g_hat))
+            else:
+                w_out = self.mhc_out.weights(mhc_stack.total).to(g.dtype)
+                g_out = (g * w_out.unsqueeze(-1).unsqueeze(-1)).sum(dim=2)
+                if self.cfg.dca.score_norm:
+                    g_out_hat = g_out * torch.rsqrt(g_out.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6).to(g_out.dtype)
+                else:
+                    g_out_hat = g_out
+                x = self.dca[-1].mix(g_out, g_out_hat)
+        elif stack is not None:
             g, g_hat = stack.stacked()
             x = self.dca[-1].mix(g, g_hat)
         logits = self._lm_head(x)
@@ -881,6 +1190,60 @@ class YumonDec(nn.Module):
 
     def param_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
+
+    @torch.no_grad()
+    def mhc_diagnostics(self, tokens: torch.Tensor) -> Optional[dict]:
+        """Summarize H_res / H_pre / H_post behavior and stream divergence over a batch."""
+        if self.cfg.mhc is None:
+            return None
+        was_training = self.training
+        self.eval()
+        try:
+            emb_raw = self.embedding(tokens)
+            if self.embed_in is not None:
+                emb_raw = self.embed_in(emb_raw)
+            x = emb_raw
+            mask = (tokens != PAD_TOKEN) if self.ngram else None
+            codes: Optional[torch.Tensor] = None
+            mhc_stack = MhcDcaStack(x, self.cfg.dca, self.cfg.mhc.streams)
+            n = self.cfg.mhc.streams
+            max_ent = math.log(n)
+            res_diags, res_ents, pre_stds, post_means, stream_stds = [], [], [], [], []
+            for i, (layer, pass_idx) in enumerate(self._steps):
+                if pass_idx == 0:
+                    if str(layer) in self.ngram:
+                        cur = mhc_stack.mean_sum()
+                        nxt, _, codes = self.ngram[str(layer)](cur, mask=mask, progress=1.0)
+                        mhc_stack.update_delta(nxt - cur)
+                    if str(layer) in self.engram:
+                        cur = mhc_stack.mean_sum()
+                        nxt = self.engram[str(layer)](cur, tokens, codes)
+                        mhc_stack.update_delta(nxt - cur)
+                if self.cfg.loop and self.cfg.loop.core[0] == layer and pass_idx == 0:
+                    mhc_stack.pin_prelude()
+                g, g_hat = mhc_stack.stacked()
+                [h_pre_q, h_pre_k, h_pre_v], h_post, h_res = self.mhc[i](mhc_stack.flat_sum())
+                hr = h_res.float()
+                res_diags.append(float(hr.diagonal(dim1=-2, dim2=-1).mean()))
+                res_ents.append(float((-(hr * hr.clamp(min=1e-9).log()).sum(dim=-1)).mean()) / max_ent)
+                pre_stds.append(float(torch.stack([h_pre_q, h_pre_k, h_pre_v], dim=0).float().std(dim=-1).mean()))
+                post_means.append(float(h_post.float().mean()))
+                xq, xk, xv = self._mhc_qkv(i, g, g_hat, h_pre_q, h_pre_k, h_pre_v)
+                out = self.blocks[layer].forward_dca(xq, xk, xv, self.rope_cos, self.rope_sin)
+                mhc_stack.mix_streams(h_res)
+                mhc_stack.push(h_post.unsqueeze(-1) * out.unsqueeze(2))
+                tot = mhc_stack.total.float()
+                stream_stds.append(float((tot - tot.mean(dim=2, keepdim=True)).pow(2).mean(-1).sqrt().mean()))
+            return {
+                "res_diag": sum(res_diags) / len(res_diags),
+                "res_ent": sum(res_ents) / len(res_ents),
+                "pre_std": sum(pre_stds) / len(pre_stds),
+                "post_mean": sum(post_means) / len(post_means),
+                "stream_spread": sum(stream_stds) / len(stream_stds),
+            }
+        finally:
+            if was_training:
+                self.train()
 
 
 @torch.no_grad()

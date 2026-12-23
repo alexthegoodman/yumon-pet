@@ -19,7 +19,7 @@
     .\scripts\package_colab_t4.ps1 -CodeOnly -Gzip
 #>
 param(
-    [string]$Config = "configs/decoder-base/yumon-newbird-t4.json",
+    [string]$Config = "configs/decoder-base/yumon-talkbird-short-tiny-mhc-dca.json",
     [string]$Output = "",
     [switch]$CodeOnly,
     [switch]$Gzip

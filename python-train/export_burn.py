@@ -118,6 +118,8 @@ def main():
     with open(os.path.join(args.checkpoint, "config.json")) as f:
         run = json.load(f)
     cfg = DecConfig.from_dict(run["model"])
+    if cfg.mhc is not None:
+        raise SystemExit("mHC checkpoints are python-train only and cannot be exported to Rust yet")
     model = YumonDec(cfg).eval()
     model.load_state_dict(torch.load(os.path.join(args.checkpoint, "model.pt"), map_location="cpu"))
     tok = Tokenizer.from_file(os.path.join(args.checkpoint, "tokenizer.json"))

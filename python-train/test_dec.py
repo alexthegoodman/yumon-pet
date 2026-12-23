@@ -7,8 +7,8 @@ import torch
 
 from dec_data import Cache, PAD, build_batch
 from dec_model import (
-    DcaConfig, DecConfig, EngramConfig, LoopConfig, MtpConfig, NgramConfig, SomGrid, SomKey,
-    YumonDec, apply_rope, rope_tables,
+    DcaConfig, DecConfig, EngramConfig, LoopConfig, MhcConfig, MtpConfig, NgramConfig, SomGrid, SomKey,
+    YumonDec, apply_rope, rope_tables, sinkhorn_knopp,
 )
 
 
@@ -433,6 +433,207 @@ def test_train_dec_mtp_smoke_and_resume():
         with open(os.path.join(out_dir, "val.csv")) as f:
             vrows = list(csv.DictReader(f))
         assert len(vrows) == 2 and "val_mtp" in vrows[0] and all(float(r["val_mtp"]) > 0 for r in vrows), vrows
+
+
+def mhc_tiny_config(dca_mode: str = "per_stream", separate_pre_qkv: bool = True,
+                    streams: int = 4, **mhc_kw) -> DecConfig:
+    cfg = seekbird_tiny_mtp_config(depth=2, loss_weight=0.3)
+    cfg.mhc = MhcConfig(
+        streams=streams,
+        sinkhorn_iters=20,
+        alpha_init=0.01,
+        separate_pre_qkv=separate_pre_qkv,
+        dca_mode=dca_mode,
+        **mhc_kw,
+    )
+    return cfg
+
+
+def test_mhc_sinkhorn_and_config_validation():
+    import json, os
+
+    torch.manual_seed(0)
+    logits = torch.randn(3, 8, 4, 4)
+    m = sinkhorn_knopp(logits, iters=20)
+    assert m.dtype == torch.float32
+    assert torch.all(m >= 0.0)
+    assert torch.allclose(m.sum(dim=-1), torch.ones(3, 8, 4), atol=1e-4)
+    assert torch.allclose(m.sum(dim=-2), torch.ones(3, 8, 4), atol=1e-4)
+
+    # Large logits must not underflow rows/cols to zero or overflow to NaN/Inf.
+    big = torch.randn(2, 4, 4, 4) * 50.0
+    mb20 = sinkhorn_knopp(big, iters=20)
+    mb50 = sinkhorn_knopp(big, iters=50)
+    assert torch.isfinite(mb20).all() and torch.isfinite(mb50).all()
+    assert torch.all(mb20 >= 0.0) and torch.allclose(mb20.sum(dim=-2), torch.ones(2, 4, 4), atol=1e-4)
+    assert (mb50.sum(dim=-1) - 1.0).abs().max() <= (mb20.sum(dim=-1) - 1.0).abs().max() + 1e-5
+
+    cfg_path = os.path.join(os.path.dirname(__file__), "..", "configs", "decoder-base",
+                            "yumon-talkbird-short-tiny-mhc-dca.json")
+    with open(cfg_path) as f:
+        parsed = DecConfig.from_code_config(json.load(f))
+    assert parsed.mhc == MhcConfig(
+        streams=4, sinkhorn_iters=20, alpha_init=0.01, separate_pre_qkv=True,
+        dca_mode="per_stream", res_diag_init=3.0, init_jitter=0.02,
+    )
+    assert DecConfig.from_dict(parsed.to_dict()).mhc == parsed.mhc
+
+    for bad in (dict(streams=1), dict(sinkhorn_iters=0), dict(alpha_init=-0.1),
+                dict(dca_mode="invalid"), dict(init_jitter=-0.1)):
+        try:
+            MhcConfig(**bad)
+            raise AssertionError(f"expected ValueError for {bad}")
+        except ValueError:
+            pass
+
+    no_dca = tiny_config(dca=None, mhc=MhcConfig())
+    try:
+        YumonDec(no_dca)
+        raise AssertionError("expected ValueError when mhc is set without dca")
+    except ValueError:
+        pass
+
+
+def test_mhc_init_matches_plain_dca():
+    """With zero jitter, alpha=0, large res_diag, and uniform b_pre/b_dca, mHC+per_stream DCA matches DCA."""
+    base_cfg = seekbird_tiny_config()
+    base_cfg.dca = DcaConfig(k=4, prelude=True)
+    mhc_cfg = seekbird_tiny_config()
+    mhc_cfg.dca = DcaConfig(k=4, prelude=True)
+    mhc_cfg.mhc = MhcConfig(
+        streams=4, sinkhorn_iters=30, alpha_init=0.0, separate_pre_qkv=True,
+        dca_mode="per_stream", res_diag_init=20.0, init_jitter=0.0,
+    )
+
+    torch.manual_seed(7)
+    m_base = YumonDec(base_cfg).eval()
+    torch.manual_seed(7)
+    m_mhc = YumonDec(mhc_cfg).eval()
+
+    # Copy shared backbone weights and broadcast DCA weights identically across streams.
+    sd_base = m_base.state_dict()
+    sd_mhc = m_mhc.state_dict()
+    for k, v in sd_base.items():
+        if k.startswith("dca."):
+            if k.endswith(".b"):
+                sd_mhc[k] = v.unsqueeze(0).expand(4, -1, -1).clone()
+            elif k.endswith(".w"):
+                sd_mhc[k] = v.unsqueeze(0).expand(4, -1).clone()
+        elif k in sd_mhc:
+            sd_mhc[k] = v.clone()
+    m_mhc.load_state_dict(sd_mhc)
+
+    tokens = torch.randint(3, 97, (2, 24))
+    with torch.no_grad():
+        lo_base, aux_base = m_base(tokens)
+        lo_mhc, aux_mhc = m_mhc(tokens)
+    assert torch.allclose(lo_mhc, lo_base, atol=1e-4), f"max diff {(lo_mhc - lo_base).abs().max()}"
+    assert torch.allclose(aux_mhc, aux_base, atol=1e-5)
+
+
+def test_mhc_causal_and_batch_invariant():
+    for dca_mode in ("per_stream", "shared"):
+        for sep_qkv in (True, False):
+            torch.manual_seed(0)
+            cfg = mhc_tiny_config(dca_mode=dca_mode, separate_pre_qkv=sep_qkv)
+            model = YumonDec(cfg).eval()
+            tokens = torch.randint(3, 97, (4, 28))
+            targets = torch.zeros_like(tokens)
+            targets[:, :-1] = tokens[:, 1:]
+            with torch.no_grad():
+                full, _, mtp_full = model(tokens, mtp_targets=targets)
+                for r in range(4):
+                    alone, _, _ = model(tokens[r:r + 1], mtp_targets=targets[r:r + 1])
+                    assert torch.allclose(alone[0], full[r], atol=1e-5), \
+                        f"{dca_mode} sep={sep_qkv} row {r} differs alone"
+                later = tokens.clone()
+                later[:, 14:] = torch.randint(3, 97, (4, 14))
+                changed, _ = model(later)
+                assert torch.allclose(changed[:, :14], full[:, :14], atol=1e-5), \
+                    f"{dca_mode} sep={sep_qkv} leaked future tokens"
+                assert not torch.allclose(changed[:, 14:], full[:, 14:])
+                assert torch.isfinite(mtp_full).all()
+
+                diag = model.mhc_diagnostics(tokens)
+                assert diag is not None
+                assert 0.0 <= diag["res_diag"] <= 1.0
+                assert 0.0 <= diag["res_ent"] <= 1.01
+
+
+def test_mhc_grad_checkpoint_accum_and_training():
+    from train_dec import mtp_valid_counts
+
+    for dca_mode in ("per_stream", "shared"):
+        cfg = mhc_tiny_config(dca_mode=dca_mode)
+        tokens = torch.randint(3, 97, (4, 20))
+        targets = torch.zeros_like(tokens)
+        targets[0, 2:10] = tokens[0, 3:11]
+        targets[1, 0:19] = tokens[1, 1:20]
+        targets[2, 4:14] = tokens[2, 5:15]
+        targets[3, 0:12] = tokens[3, 1:13]
+
+        grads_ref, logits_ref = None, None
+        for mode in ("none", "loop", "all"):
+            torch.manual_seed(0)
+            m = YumonDec(cfg).train()
+            lo, au, ms = m(tokens[:, :-1], progress=0.1, grad_checkpoint=mode, mtp_targets=targets[:, :-1])
+            counts = mtp_valid_counts(targets[:, :-1].numpy(), cfg.mtp.depth)
+            mtp_loss = sum(ms[k] / counts[k] for k in range(cfg.mtp.depth) if counts[k] > 0) * (
+                cfg.mtp.loss_weight / cfg.mtp.depth
+            )
+            ce = torch.nn.functional.cross_entropy(lo.reshape(-1, 97), targets[:, :-1].reshape(-1), ignore_index=PAD)
+            (ce + au + mtp_loss).backward()
+            grads = {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None}
+            if mode == "none":
+                logits_ref, grads_ref = lo.detach(), grads
+                assert any(n.startswith("mhc.") and g.abs().sum() > 0 for n, g in grads_ref.items()), \
+                    f"{dca_mode}: mhc params must receive nonzero gradients"
+                assert any(n.startswith("mhc_out.") and g.abs().sum() > 0 for n, g in grads_ref.items()), \
+                    f"{dca_mode}: mhc_out params must receive nonzero gradients"
+                assert any(n.startswith("dca.") and g.abs().sum() > 0 for n, g in grads_ref.items()), \
+                    f"{dca_mode}: dca params must receive nonzero gradients"
+            else:
+                assert torch.allclose(lo.detach(), logits_ref, atol=1e-5)
+                assert grads.keys() == grads_ref.keys()
+                for n in grads_ref:
+                    assert torch.allclose(grads[n], grads_ref[n], atol=1e-4, rtol=1e-4), \
+                        f"{dca_mode} {mode} grad mismatch on {n}"
+
+        # Grad accumulation parity.
+        torch.manual_seed(0)
+        m_acc = YumonDec(cfg).train()
+        sub_tg = targets[:, :-1]
+        step_sup = int((sub_tg != PAD).sum())
+        step_tok = int((tokens[:, :-1] != PAD).sum())
+        step_mtp_counts = mtp_valid_counts(sub_tg.numpy(), cfg.mtp.depth)
+        for s in (0, 2):
+            tok_s, tg_s = tokens[s:s + 2, :-1], sub_tg[s:s + 2]
+            w_ce = int((tg_s != PAD).sum()) / step_sup
+            w_aux = int((tok_s != PAD).sum()) / step_tok
+            lo, au, ms = m_acc(tok_s, progress=0.1, mtp_targets=tg_s)
+            ce = torch.nn.functional.cross_entropy(lo.reshape(-1, 97), tg_s.reshape(-1), ignore_index=PAD)
+            mtp_loss = sum(ms[k] / step_mtp_counts[k] for k in range(cfg.mtp.depth) if step_mtp_counts[k] > 0) * (
+                cfg.mtp.loss_weight / cfg.mtp.depth
+            )
+            (ce * w_ce + au * w_aux + mtp_loss).backward()
+        for n, g in grads_ref.items():
+            ga = dict(m_acc.named_parameters())[n].grad
+            assert torch.allclose(ga, g, atol=1e-4, rtol=1e-4), f"{dca_mode} grad accum mismatch on {n}"
+
+    # End-to-end training reduces loss and streams diverge from identical start.
+    torch.manual_seed(0)
+    m_opt = YumonDec(mhc_tiny_config(dca_mode="per_stream")).train()
+    opt = torch.optim.AdamW(m_opt.parameters(), lr=3e-3, eps=1e-7, weight_decay=0.01)
+    t_seq = torch.randint(3, 97, (4, 24))
+    losses = []
+    for _ in range(30):
+        lo, au = m_opt(t_seq[:, :-1])
+        ce = torch.nn.functional.cross_entropy(lo.reshape(-1, 97), t_seq[:, 1:].reshape(-1))
+        opt.zero_grad(); (ce + au).backward(); opt.step()
+        losses.append(float(ce.detach()))
+    assert losses[-1] < losses[0] - 0.5, f"mHC loss did not drop: {losses[0]} -> {losses[-1]}"
+    diag = m_opt.mhc_diagnostics(t_seq[:, :-1])
+    assert diag["stream_spread"] > 0.0, f"expected streams to diverge, got {diag}"
 
 
 if __name__ == "__main__":
